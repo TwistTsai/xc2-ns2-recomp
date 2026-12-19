@@ -1,37 +1,34 @@
-name: linux-launcher
+name: build-linux-launcher
 
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     paths:
-      - 'src-tauri/**'
-      - 'src/**'
-      - 'package.json'
-      - 'package-lock.json'
+      - 'launcher/**'
       - '.github/workflows/linux.yml'
+  pull_request:
+    paths:
+      - 'launcher/**'
+      - '.github/workflows/linux.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-linux-launcher-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 45
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Node 22
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-
-      - name: Rust stable
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Rust cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: 'src-tauri -> target'
-
-      - name: System deps (WebKitGTK / Tauri 2)
+      - name: Install Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -41,43 +38,60 @@ jobs:
             libayatana-appindicator3-dev \
             libssl-dev \
             libxdo-dev \
+            libfuse2 \
             patchelf \
+            pkg-config \
+            file \
             build-essential \
-            curl wget file
+            curl \
+            wget
 
-      - name: Frontend build
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: launcher/package-lock.json
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher/src-tauri
+
+      - name: Install frontend dependencies
+        working-directory: launcher
+        run: npm ci
+
+      - name: Build Linux launcher (AppImage and deb)
+        working-directory: launcher
         run: |
-          npm ci
-          npm run build
+          npm run tauri build -- \
+            --ci \
+            --bundles appimage,deb \
+            --config '{"bundle":{"active":true}}'
 
-      - name: Enable bundling (AppImage/deb)
-        continue-on-error: true
+      - name: Verify build outputs
+        working-directory: launcher
         run: |
-          sudo apt-get install -y jq
-          jq '.bundle.active = true' src-tauri/tauri.conf.json > /tmp/t.json
-          mv /tmp/t.json src-tauri/tauri.conf.json
+          test -x src-tauri/target/release/xc2-launcher
+          test -n "$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' -print -quit)"
+          test -n "$(find src-tauri/target/release/bundle/deb -maxdepth 1 -name '*.deb' -print -quit)"
 
-      - name: Build launcher binary
-        run: |
-          cd src-tauri
-          cargo build --release
-
-      - name: Build AppImage + deb (optional)
-        continue-on-error: true
-        run: |
-          npx tauri build --bundles appimage,deb
-
-      - name: Upload binary
+      - name: Upload launcher binary
         uses: actions/upload-artifact@v4
         with:
-          name: xc2-launcher-linux-binary
-          path: src-tauri/target/release/xc2-launcher
+          name: xc2-launcher-linux-x86_64
+          path: launcher/src-tauri/target/release/xc2-launcher
+          if-no-files-found: error
 
-      - name: Upload bundles
+      - name: Upload AppImage and deb
         uses: actions/upload-artifact@v4
         with:
-          name: xc2-launcher-linux-bundles
+          name: xc2-launcher-linux-packages
           path: |
-            src-tauri/target/release/bundle/appimage/*.AppImage
-            src-tauri/target/release/bundle/deb/*.deb
-          if-no-files-found: ignore
+            launcher/src-tauri/target/release/bundle/appimage/*.AppImage
+            launcher/src-tauri/target/release/bundle/deb/*.deb
+          if-no-files-found: error

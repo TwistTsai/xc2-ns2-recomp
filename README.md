@@ -61,8 +61,12 @@ An ahead-of-time ("static") recompilation of the **Nintendo Switch 2 program of 
 The release package is self-contained — no Visual Studio, Python, .NET, or Zig installation is required.
 
 1. **Download & Extract** the latest release archive from [GitHub Releases](https://github.com/weile10000/xc2-ns2-recomp/releases/latest) into a clean folder.
-2. **Set up** — Run `xc2-launcher.exe`, select your own 3.0.1 dump (a `.nup` package or an extracted directory holding `exefs/` and `romfs/`), and click **Set up**. The launcher unpacks/links your dump, lifts and compiles `xc2_boot.exe`, translates all game shaders to SPIR-V, and runs a short headless prefill pass.
+2. **Set up** — Run `xc2-launcher.exe` (Windows) or `xc2-launcher.AppImage` (Linux/SteamOS), select your own 3.0.1 dump (a `.nup` package or an extracted directory holding `exefs/` and `romfs/`), and click **Set up**. The launcher unpacks/links your dump, lifts and compiles `xc2_boot.exe`, translates all game shaders to SPIR-V, and runs a short headless prefill pass.
 3. **Play** — Click **Play**. On the very first boot per GPU driver, Vulkan compiles its pipeline cache briefly before entering the title screen.
+
+On Linux / SteamOS the launcher is a native AppImage. `xc2_boot.exe` stays a Windows program and runs through Steam's
+Proton, `umu-run`, or Wine (`Settings > Runner`, or **Add to Steam** on the Play page). The Linux release tarball is
+`XC2-package-dist-<version>-linux-x64.tar.gz`.
 
 <details>
 <summary><strong>What you must supply, save locations, in-game hotkeys &amp; bug reports</strong></summary>
@@ -94,7 +98,11 @@ The underlying Switch/NVN layer lives in `third_party/fefw-recomp/`, while every
 
 ## Build from Source
 
-Requirements: **Native Windows 11 x64** *(primary target covered by release testing; Windows 10 x64 and Linux / SteamOS / Proton / Wine receive best-effort compatibility without guaranteed full regression support — community PRs and forks are welcome)*, **Vulkan 1.3 GPU**, **16 GB+ RAM**, **~60 GB free disk** (for source checkout + lifted C++ + objects), and the dev toolchain (VS Build Tools, LLVM/`clang-cl`, CMake + Ninja, .NET 10 SDK, Vulkan SDK, Python 3.12+, PowerShell 7). Full steps: [docs/BUILD.md](docs/BUILD.md) & [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
+Requirements: **Native Windows 11 x64** for the Windows build, or **x86_64 Linux** for the native AppImage launcher
+(the game itself still runs through Proton/umu-run/Wine), **Vulkan 1.3 GPU**, **16 GB+ RAM**, **~60 GB free disk**
+(for source checkout + lifted C++ + objects), and the dev toolchain (VS Build Tools, LLVM/`clang-cl`, CMake + Ninja,
+.NET 10 SDK, Vulkan SDK, Python 3.12+, PowerShell 7 on Windows; node + npm, Rust, .NET 10 SDK and Tauri's Linux
+packages for the AppImage). Full steps: [docs/BUILD.md](docs/BUILD.md) & [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md).
 
 ```powershell
 # Place your 3.0.1 ExeFS modules in xc2\game\xc2ns301\
@@ -210,8 +218,12 @@ Requirements: **Native Windows 11 x64** *(primary target covered by release test
 发行版压缩包为完全自包含环境——**无需预先安装 MSVC、Python、.NET 或 Zig**。
 
 1. **下载并解压**：从 [GitHub Releases](https://github.com/weile10000/xc2-ns2-recomp/releases/latest) 下载最新版发行包，解压到一个**干净的独立文件夹**。
-2. **首次初始化（Set up）**：运行 `xc2-launcher.exe`，选择你自己合法提取的 3.0.1 游戏副本（`.nup` 整包，或已解包的 `exefs/` + `romfs/` 目录），点击 **Set up**。工具会自动完成文件挂载、C++ 代码举升与原生编译、全量着色器 SPIR-V 翻译以及首帧无头预热。
+2. **首次初始化（Set up）**：运行 `xc2-launcher.exe`（Windows）或 `xc2-launcher.AppImage`（Linux / SteamOS），选择你自己合法提取的 3.0.1 游戏副本（`.nup` 整包，或已解包的 `exefs/` + `romfs/` 目录），点击 **Set up**。工具会自动完成文件挂载、C++ 代码举升与原生编译、全量着色器 SPIR-V 翻译以及首帧无头预热。
 3. **开始游玩（Play）**：初始化完成后点击 **Play**。更换显卡驱动后的首次启动会短暂编译一次 GPU 管线，随后即可进入标题画面。
+
+Linux / SteamOS 使用原生 AppImage 启动器；`xc2_boot.exe` 仍是 Windows 程序，由 Steam 的 Proton、`umu-run` 或 Wine
+运行（在 **Settings > Runner** 配置，或在 Play 页点击 **Add to Steam**）。Linux 发行包名为
+`XC2-package-dist-<version>-linux-x64.tar.gz`。
 
 <details>
 <summary><strong>自备清单、存档位置、游戏内快捷键与反馈报告方法（点击展开）</strong></summary>
@@ -243,7 +255,7 @@ ExeFS (NSO) ──nxrecomp 举升──▶ C++ ──Zig / clang-cl──▶ 模
 
 ## 从源码构建
 
-环境要求：**原生 Windows 11 x64**（主要测试与官方支持目标；Windows 10 x64 与 Linux / SteamOS (Proton / Wine) 仅提供尽力适配，暂不保证完整回归测试，欢迎社区 PR 或 Fork）、**支持 Vulkan 1.3 的显卡**、**16 GB+ 内存**、**约 60 GB 可用磁盘空间**，以及全套构建工具链（VS Build Tools、LLVM/`clang-cl`、CMake + Ninja、.NET 10 SDK、Vulkan SDK、Python 3.12+、PowerShell 7）。完整步骤请查阅 [docs/BUILD.md](docs/BUILD.md) 与 [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md)。
+环境要求：Windows 构建需要**原生 Windows 11 x64**；Linux 构建需要 **x86_64 Linux**（原生 AppImage 启动器，游戏本体仍通过 Proton / `umu-run` / Wine 运行）、**支持 Vulkan 1.3 的显卡**、**16 GB+ 内存**、**约 60 GB 可用磁盘空间**，以及全套构建工具链（Windows：VS Build Tools、LLVM/`clang-cl`、CMake + Ninja、.NET 10 SDK、Vulkan SDK、Python 3.12+、PowerShell 7；Linux：node + npm、Rust、.NET 10 SDK 与 Tauri 的 Linux 依赖）。完整步骤请查阅 [docs/BUILD.md](docs/BUILD.md) 与 [docs/ENVIRONMENT.md](docs/ENVIRONMENT.md)。
 
 ```powershell
 # 先将 3.0.1 的 ExeFS 模块放入 xc2\game\xc2ns301\

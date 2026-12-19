@@ -92,7 +92,7 @@ An update never reads, moves or deletes anything in this list.
   setup/                      the setup's own state and logs
   nxrt.ini controls.ini       the runtime settings and your pad mapping
   nxrt.log                    the runtime log of the last session
-  setup.log                   the log of the last Set up
+  setup/setup.log             the log of the last Set up
 
 Every path here is relative to this folder, so the whole thing can be moved or
 renamed and the game still finds its saves.

@@ -32,13 +32,13 @@ const statusMsg = (s) => statusText(s);
 
 function reportHtml(s) {
   if (s.state !== 'exited') return '';
-  const files = s.files.filter((f) => s.crashed || f.name === 'fefw.log');
+  const files = s.files.filter((f) => s.crashed || f.name === 'nxrt.log');
   return `
     <div class="card">
       <h2>${icon(s.crashed ? 'circle-alert' : 'file-text')}${esc(t(s.crashed ? 'play.reportCrashed' : 'play.reportClean'))}</h2>
       <p class="dim">${esc(statusMsg(s))}</p>
       ${files.length ? `<div class="row wrap" style="margin-top: var(--space-4)">${files
-        .map((f) => `<button class="btn" data-open="${esc(f.name)}">${icon('file-text')}${esc(f.name)}${f.fresh && f.name !== 'fefw.log' ? esc(t('play.fileNew')) : ''}</button>`)
+        .map((f) => `<button class="btn" data-open="${esc(f.name)}">${icon('file-text')}${esc(f.name)}${f.fresh && f.name !== 'nxrt.log' ? esc(t('play.fileNew')) : ''}</button>`)
         .join('')}</div>` : ''}
       ${s.crashed ? `<p class="dim" style="margin-top: var(--space-4)">${esc(t('play.recordHint'))}</p>
       <div class="row wrap"><button class="btn primary" id="record">${icon('file-text')}${esc(t('play.recordReport'))}</button></div>` : ''}
@@ -53,7 +53,7 @@ export async function render(el, ctx) {
   const modsSnap = ov.repo_ok ? await api('list_mods').catch(() => null) : null;
   let voiceStatus = ov.repo_ok ? await api('voice_subtitles_status').catch(() => null) : null;
   let status = await api('game_status');
-  // Linux: fefw.exe as a non-Steam game (steam.rs)
+  // Linux: xc2_boot.exe as a non-Steam game (steam.rs)
   let steam = await api('steam_status').catch(() => ({ available: false }));
   let addingSteam = false;
 

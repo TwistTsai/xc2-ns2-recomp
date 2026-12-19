@@ -2578,7 +2578,9 @@ int storage_slot_for(int nvn_stage, int c0_offset) {
 // ---- compute shadows: storage and texel buffers of a dispatch in device-local memory ---------------------------------------------
 // Pools are the game's own memory imported into Vulkan, so a shader reaches storage buffers and texel buffers over PCIe. Compute shaders
 // that work on such buffers (the exposure histogram's atomics, the 4 MiB simulation buffers) took 9 ms each on an RTX 3080. [nvn]
-// compute_shadows (default on): each storage or texel buffer range a dispatch binds (up to 16 MiB) is bound from device-local memory.
+// [nvn] compute_shadows (default auto): copy compute storage buffers to/from device-local shadow buffers (or direct pool mirror)
+// so discrete GPUs do not cross PCIe per shader access. auto: off on integrated GPUs (unified memory: host-imported buffers are already
+// in the same RAM, so shadow copies waste bandwidth and extra barriers), on elsewhere. true / false force it.
 //  * Direct ([nvn] compute_direct, default on): the range is in a pool with a device-local copy (nvn_gpu_pool.cpp, the pool mirror). The
 //    dispatch binds the copy itself. Pages the copy does not hold (the CPU wrote them since the GPU last used them) are copied in from the
 //    pool first (mirror_fill), so only the CPU's writes cross PCIe. A range the shader may write is written in the copy; it goes back to the
@@ -2602,7 +2604,19 @@ uint64_t g_sh_direct = 0, g_sh_direct_filled = 0, g_sh_bytes_fill = 0, g_sh_byte
 constexpr VkDeviceSize kShadowMax = 16ull << 20;
 
 bool compute_shadows_on() {
-    static const bool on = nxrt::config_get_bool("nvn", "compute_shadows", true);
+    static const bool on = [] {
+        std::string v = nxrt::config_get_str("nvn", "compute_shadows", "auto");
+        for (char& c : v) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (v.empty() || v == "auto") {
+            const bool igpu = device().properties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
+            const bool r = !igpu;
+            NXLOG_I(kTag, "[nvn] compute_shadows = auto: %s (%s)", r ? "on" : "off", igpu ? "integrated GPU" : "discrete GPU");
+            return r;
+        }
+        const bool r = !(v == "false" || v == "0" || v == "off" || v == "no");
+        NXLOG_I(kTag, "[nvn] compute_shadows = %s", r ? "on" : "off");
+        return r;
+    }();
     return on;
 }
 bool compute_direct_on() {

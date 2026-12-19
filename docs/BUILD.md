@@ -1,7 +1,9 @@
 # Building
 
-Windows x86-64 only. The build has three parts: the runtime libraries (C++/Vulkan), the lifted game code
-(the NSO modules translated to C++), and the boot executable that links them.
+The Windows build is x86-64 only. The build has three parts: the runtime libraries (C++/Vulkan), the lifted game code
+(the NSO modules translated to C++), and the boot executable that links them. The release package can also be repacked
+for Linux/SteamOS with a native AppImage launcher while `xc2_boot.exe` still runs through Proton, `umu-run` or Wine
+(see [4.3.1](#431-linux--steamos-package-native-appimage-launcher)).
 
 The reference toolchain is described in [docs/ENVIRONMENT.md](ENVIRONMENT.md); this page is the shortest path.
 
@@ -174,6 +176,43 @@ the new candidate passes. To repeat the check, pass the same directory, ZIP and 
 version to `verify-package.ps1` with `-Path`, `-Archive`, `-Mode package` and
 `-ExpectedVersion`. The target must match the launcher's product version (an extra
 trailing zero component is accepted), the payload marker, and the release documents.
+
+### 4.3.1 Linux / SteamOS package (native AppImage launcher)
+
+`tools/build/make-release-linux.sh` takes the flat Windows package written by `tools/build/make-package.ps1` and writes
+`XC2-package-dist-<version>-linux-x64.tar.gz` (top-level folder `xc2-ns2-recomp-<version>/`, default output
+`work/release/`, outside the tracked tree). It replaces the Windows launcher, bundled Python, Zig and shader
+translator with Linux builds; the runtime (`runtime/xc2_rt.dll`, `xc2_rt.lib`, `xc2_rt.map`, FFmpeg DLLs), the setup
+engine and the game tool chain stay unchanged because `xc2_boot.exe` remains a Windows PE that Proton, `umu-run` or
+Wine runs.
+
+On Ubuntu 26.04 (or a comparable Debian/Ubuntu system):
+
+```bash
+sudo apt install build-essential file curl git rsync unzip tar python3 nodejs npm dotnet-sdk-10.0 \
+    libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+
+Build the Windows package somewhere with `pwsh` and the Windows toolchain first, then on x86_64 Linux:
+
+```bash
+tools/build/make-release-linux.sh /abs/path/XC2-package-dist-0.4.1.zip --out /abs/out
+# If the Tauri AppImage was already built, pass it instead of running npm/Rust again:
+tools/build/make-release-linux.sh /abs/path/XC2-package-dist-0.4.1.zip --appimage /abs/path/xc2-launcher.AppImage
+```
+
+The script downloads pinned Zig 0.17.0 and python-build-standalone CPython 3.13.18 (`tools/build/python-lock.json`,
+`linux` section), verifies their SHA-256, stages Ryujinx `a82350bb774f70fcbd41c9987bf67a3775409963` (or uses
+`RYUBING_DIR`), publishes the self-contained `linux-x64` shader harness, installs the locked Python wheels plus
+`nxrecomp` into the package, and builds the Tauri AppImage. The package-level Python from `tools/python/bin/python3`
+runs `tools/build/verify_payload.py --platform linux` over the tree and the final tarball; the script also rejects
+game files/keys/cache entries, symlinks, and build-machine paths (including inside the AppImage), then writes a
+sorted, root-owned, timestamp-free `tar.gz`.
+
+The Linux launcher starts `xc2_boot.exe` through Steam's Proton when available, else `umu-run`, else `wine`;
+Settings > Runner accepts a custom command, and the Play page can add the game to Steam. Proton/Wine prefixes live in
+`~/.local/share/xc2-ns2-recomp/` (or `RECOMPLAUNCHER_DATA` when RecompLauncher starts the launcher).
 
 ### 4.4 the monolithic exe (diagnostics only)
 

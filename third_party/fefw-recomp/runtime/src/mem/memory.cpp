@@ -136,6 +136,7 @@ uint64_t g_committed = 0;                 // bytes of pages whose bit is set
 // write tracker's arm (heap_rw_pages) answer heap ranges from this table.
 std::vector<uint8_t> g_heap_cls;
 std::atomic<uint64_t> g_heap_epoch{0};    // bumped by every change of the table, inside the change's OsWriteScope
+std::atomic<bool> g_wine_section_ok{false};  // set by the Vulkan back end after probing section-alias host imports under Wine
 struct Alias {
     uint64_t size;
     uint64_t offset;                      // section offset of the first byte of the view
@@ -653,6 +654,9 @@ bool is_mapped(uint64_t addr, uint64_t size) {
 // ---------------------------------------------------------------------------------------------------------------------
 // heap section
 
+void set_wine_section_supported(bool ok) { g_wine_section_ok.store(ok, std::memory_order_release); }
+bool wine_section_supported() { return g_wine_section_ok.load(std::memory_order_acquire); }
+
 bool heap_create(uint64_t reserve_bytes) {
     if (!initialised() && !init()) return false;
     std::lock_guard lk(g_heap_mu);
@@ -669,10 +673,12 @@ bool heap_create(uint64_t reserve_bytes) {
                 static_cast<unsigned long long>(size), static_cast<unsigned long long>(kHeapMax));
         return false;
     }
-    // [memory] heap_section: auto (default) = a section unless running under Wine (memory.h), 1 = always, 0 = never
+    // [memory] heap_section: auto (default) = a section on Windows, or under Wine when the GPU driver passed the section-import
+    // probe (memory.h); 1 = always, 0 = never
     const std::string mode = nxrt::config_get_str("memory", "heap_section", "auto");
     const HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
     const bool wine = ntdll && GetProcAddress(ntdll, "wine_get_version");
+    const bool wine_ok = wine && g_wine_section_ok.load(std::memory_order_acquire);
     // A big heap used to take the private path unconditionally, because a 10.4 GiB MapViewOfFileEx at kHeapBase once failed with
     // ERROR_INVALID_ADDRESS (HANDOVER 80). The section view works again as of 2026-11-14 (measured: "section of 12288 MiB, primary
     // view at 7800000000"), and the private path costs the alias views every NVN pool needs. So the section is now tried for every
@@ -691,8 +697,8 @@ bool heap_create(uint64_t reserve_bytes) {
                 static_cast<unsigned long long>(size >> 20), static_cast<unsigned long long>(kHeapBase), why);
         return true;
     };
-    if (mode == "0") return make_private("[memory] heap_section = 0");
-    if (mode != "1" && wine) return make_private("Wine");
+    if (mode == "0" || (mode != "1" && wine && !wine_ok))
+        return make_private(mode == "0" ? "[memory] heap_section = 0" : "Wine, GPU cannot import section views");
     HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_RESERVE,
                                     static_cast<DWORD>(size >> 32), static_cast<DWORD>(size & 0xFFFFFFFFu), nullptr);
     if (!sec) {
@@ -728,8 +734,8 @@ bool heap_create(uint64_t reserve_bytes) {
     }
     g_section = sec;
     init_heap_tables(size);
-    NXLOG_I(kTag, "heap: section of %llu MiB, primary view at %llx", static_cast<unsigned long long>(size >> 20),
-            static_cast<unsigned long long>(kHeapBase));
+    NXLOG_I(kTag, "heap: section of %llu MiB, primary view at %llx%s", static_cast<unsigned long long>(size >> 20),
+            static_cast<unsigned long long>(kHeapBase), wine ? (mode == "1" ? " (Wine, forced)" : " (Wine, probed)") : "");
     return true;
 }
 

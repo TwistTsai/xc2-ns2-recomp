@@ -19,6 +19,8 @@ import datetime
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -43,6 +45,220 @@ def resolve_install_root(script_path):
 ROOT = resolve_install_root(__file__)
 
 VUID_RE = re.compile(r"(VUID-[A-Za-z0-9_-]+|Undefined-Value-[A-Za-z]+)")
+
+IS_WIN = sys.platform == "win32"
+# Environment values the Windows runtime reads as paths: they must be given as the game sees them
+# (host paths on Windows, Z:/... under Wine/Proton), while the Python side keeps using host paths.
+GAME_PATH_ENV = (
+    "NXRT_FS_EXEFS", "NXRT_FS_MODS", "NXRT_FS_ROMFS", "NXRT_FS_SAVE_DIR", "NXRT_INI",
+    "NXRT_LAUNCHER_DIR", "NXRT_LOG", "NXRT_NVN_FRAME_CSV", "NXRT_NVN_BC7_CACHE",
+    "NXRT_NVN_SHADER_CACHE", "NXRT_NVN_DUMP_MISSING", "NXRT_NVN_HOT_STATE_FILE",
+    "NXRT_NVN_SKIP_FS_FILE", "NXRT_NVN_SHOT_DIR", "NXRT_NVN_DUMP_INT_OUT",
+    "NXRT_DLSS_HOT_FILE", "NXRT_GFX_SCREENSHOT", "NXRT_ALBUM_DIR", "NXRT_FATAL_REPORT_PATH",
+    "NXRT_PL_FONT_DIR", "NXRT_PROMPTS_DIR", "NXRT_AUDIO_WAV_DUMP", "NXRT_TEX_OVERRIDE_DIR",
+    "NXRT_FILM_DUMP", "NXRT_FS_TRACE_STACK_FILE", "NXRT_AOC_DIR",
+)
+
+
+def to_game_path(path):
+    """A host path as xc2_boot.exe (a Windows binary) sees it: native on Windows, Z:/... for absolute
+    paths on Linux. Relative paths (including __safe_mode_no_mods__) stay exactly as given."""
+    s = str(path).replace("\\", "/")
+    if IS_WIN or s.startswith(("Z:", "z:")) or not s.startswith("/"):
+        return s
+    return "Z:" + s
+
+
+def _vdf_values(text, key):
+    quoted = '"%s"' % key
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith(quoted):
+            continue
+        rest = s[len(quoted):].strip()
+        if len(rest) >= 2 and rest[0] == '"' and rest[-1] == '"':
+            out.append(rest[1:-1].replace("\\\\", "\\"))
+    return out
+
+
+def _steam_proton_words():
+    home = os.environ.get("HOME")
+    if not home:
+        return None
+    home_p = Path(home)
+    launcher = _launcher_data()
+    if launcher:
+        data = launcher / "proton"
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME")
+        base = Path(xdg) if xdg and os.path.isabs(xdg) else home_p / ".local" / "share"
+        data = base / "xc2-ns2-recomp" / "proton"
+    root = libs = None
+    for rel in (".local/share/Steam", ".steam/steam", ".steam/root",
+                ".var/app/com.valvesoftware.Steam/.local/share/Steam"):
+        cand = home_p / rel
+        if not cand.exists():
+            continue
+        try:
+            cand = cand.resolve(strict=True)
+        except OSError:
+            continue
+        vdf = cand / "steamapps" / "libraryfolders.vdf"
+        if not vdf.is_file():
+            continue
+        root = cand
+        libs = []
+        for raw in [str(cand)] + _vdf_values(vdf.read_text(encoding="utf-8", errors="replace"), "path"):
+            try:
+                lib = Path(raw).resolve(strict=True)
+            except OSError:
+                continue
+            if (lib / "steamapps").is_dir() and lib not in libs:
+                libs.append(lib)
+        break
+    if root is None:
+        return None
+    override = os.environ.get("PROTON_DIR")
+    if override:
+        pdir = Path(override) if (Path(override) / "proton").is_file() else None
+    else:
+        found = []
+        for lib in libs:
+            common = lib / "steamapps" / "common"
+            if not common.is_dir():
+                continue
+            for entry in common.iterdir():
+                if entry.name.startswith("Proton") and (entry / "proton").is_file():
+                    found.append(entry)
+        pdir = None
+        if found:
+            def rank(entry):
+                if "Experimental" in entry.name:
+                    return (2, [])
+                nums = [int(x) for x in re.findall(r"\d+", entry.name)]
+                return (1 if nums else 0, nums)
+            pdir = max(found, key=rank)
+    if pdir is None:
+        return None
+    data.mkdir(parents=True, exist_ok=True)
+    words = ["STEAM_COMPAT_DATA_PATH=%s" % data,
+             "STEAM_COMPAT_CLIENT_INSTALL_PATH=%s" % root]
+    manifest_p = pdir / "toolmanifest.vdf"
+    manifest = manifest_p.read_text(encoding="utf-8", errors="replace") if manifest_p.is_file() else ""
+    appids = _vdf_values(manifest, "require_tool_appid")
+    if appids:
+        for lib in libs:
+            acf_p = lib / "steamapps" / ("appmanifest_%s.acf" % appids[0])
+            if not acf_p.is_file():
+                continue
+            dirs = _vdf_values(acf_p.read_text(encoding="utf-8", errors="replace"), "installdir")
+            if not dirs:
+                continue
+            entry = lib / "steamapps" / "common" / dirs[0] / "_v2-entry-point"
+            if entry.is_file():
+                words.extend([str(entry), "--verb=waitforexitandrun", "--"])
+                break
+    words.extend([str(pdir / "proton"), "waitforexitandrun"])
+    return words
+
+
+def _launcher_data():
+    value = os.environ.get("RECOMPLAUNCHER_DATA")
+    return Path(value) if value and os.path.isabs(value) else None
+
+
+def _wine_prefix():
+    if os.environ.get("WINEPREFIX"):
+        return None
+    data = _launcher_data()
+    return data / "wine" if data else None
+
+
+def _is_umu(words):
+    it = iter(words)
+    in_env = False
+    for w in it:
+        if not in_env and w == "env":
+            in_env = True
+            continue
+        if in_env and w in ("-u", "--unset"):
+            next(it, None)
+            continue
+        if not (in_env and w.startswith("-")) and "=" not in w:
+            return Path(w).name == "umu-run"
+    return False
+
+
+def resolve_runner(spec=None):
+    """Runner words for xc2_boot.exe on Linux (leading KEY=VALUE assignments plus the command)."""
+    if IS_WIN:
+        return []
+    spec = (os.environ.get("XC2_RUNNER", "") if spec is None else spec).strip()
+    if spec and spec != "auto":
+        if spec == "proton":
+            w = _steam_proton_words()
+            if w:
+                return w
+        elif spec in ("umu", "umu-run"):
+            found = shutil.which("umu-run")
+            if found:
+                prefix = _wine_prefix()
+                return ([f"WINEPREFIX={prefix}"] if prefix else []) + [found]
+        elif spec == "wine":
+            found = shutil.which("wine")
+            if found:
+                prefix = _wine_prefix()
+                return ([f"WINEPREFIX={prefix}"] if prefix else []) + [found]
+        else:
+            return shlex.split(spec)
+    w = _steam_proton_words()
+    if w:
+        return w
+    for name in ("umu-run", "wine"):
+        found = shutil.which(name)
+        if found:
+            prefix = _wine_prefix()
+            return ([f"WINEPREFIX={prefix}"] if prefix else []) + [found]
+    return []
+
+
+def _split_runner(words):
+    env = {}
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if "=" in w:
+            k, v = w.split("=", 1)
+            if k and "/" not in k:
+                env[k] = v
+                i += 1
+                continue
+        break
+    return env, words[i:]
+
+
+def _container_mounts(dirs):
+    home = Path(os.environ["HOME"]).resolve() if os.environ.get("HOME") else None
+    shared = (Path("/mnt"), Path("/media"), Path("/run/media"))
+    kept = []
+    for d in dirs:
+        try:
+            d = d.resolve()
+        except OSError:
+            pass
+        s = str(d)
+        if not s.startswith("/") or ":" in s:
+            continue
+        if any(d == sh or sh in d.parents for sh in shared):
+            continue
+        if home is not None and (d == home or home in d.parents):
+            continue
+        if any(d == k or k in d.parents for k in kept):
+            continue
+        kept = [k for k in kept if not (k == d or d in k.parents)]
+        kept.append(d)
+    return ":".join(str(p) for p in kept) if kept else None
 
 
 def read_env(path):
@@ -139,18 +355,41 @@ def run_game(args, out_dir):
     spec = env.pop("XC2_REPORT_INPUTS", None)
     exefs, inputs = json.loads(spec) if spec else standalone_inputs()
     env.update(inputs)
-    env["NXRT_LOG"] = log
     if not args.no_validation:
         env["NXRT_GFX_VALIDATION"] = "1"
     env["NXRT_NVN_DS_DEBUG"] = "1"
     env["NXRT_NVN_FS_DEBUG"] = "1"
-    env["NXRT_NVN_FRAME_CSV"] = csv
+    runner = resolve_runner()
+    runner_env, runner_cmd = _split_runner(runner)
+    env.update(runner_env)
+    # Steam's container only sees the home folder, /mnt, /media and Steam libraries
+    if runner_cmd and "STEAM_COMPAT_MOUNTS" not in env:
+        mount_dirs = [Path(ROOT), Path(exefs).parent, Path(exe).parent]
+        for key in GAME_PATH_ENV:
+            value = env.get(key)
+            if value and str(value).startswith("/"):
+                mount_dirs.append(Path(value))
+        dll = env.get("LSFGVK_DLL_PATH")
+        if dll:
+            mount_dirs.append(Path(dll).parent)
+        mounts = _container_mounts(mount_dirs)
+        if mounts:
+            env["STEAM_COMPAT_MOUNTS"] = mounts
+    if _is_umu(runner_cmd) and "GAMEID" not in env:
+        env["GAMEID"] = "0"
+    env["NXRT_LOG"] = to_game_path(log)
+    env["NXRT_NVN_FRAME_CSV"] = to_game_path(csv)
+    for key in GAME_PATH_ENV:
+        if env.get(key):
+            env[key] = to_game_path(env[key])
     dumps = {folder / name: signature(folder / name)
              for folder in (Path(ROOT), Path(exe).absolute().parent)
              for name in ("xc2_boot_freeze.txt", "xc2_boot_crash.txt", "xc2_boot_devicelost.txt")}
     started = time.time_ns()
     t0 = time.time()
-    argv = [exe, "--exefs", exefs, "--link", "host", "--gfx", "headless" if args.headless else "window", "--log", log]
+    argv = (runner_cmd if runner_cmd else []) + [
+        exe, "--exefs", to_game_path(exefs), "--link", "host",
+        "--gfx", "headless" if args.headless else "window", "--log", to_game_path(log)]
     print("running: %s" % " ".join(argv))
     print("close the game when you have seen enough; this packages the run afterwards.")
     p = subprocess.Popen(argv, cwd=ROOT, env=env)
@@ -253,7 +492,7 @@ def main():
     ap.add_argument("--seconds", type=int, default=0, help="stop the game this many seconds after it starts")
     ap.add_argument("--stall", type=int, default=60, help="stop when the log has not grown for this many seconds (a frozen game)")
     ap.add_argument("--from-log", default="", help="package this log instead of running the game")
-    ap.add_argument("--exe", default="", help="the game executable (default: <install>\\xc2_boot.exe)")
+    ap.add_argument("--exe", default="", help="the game executable (default: <install>/xc2_boot.exe)")
     ap.add_argument("--no-validation", action="store_true", help="do not force NXRT_GFX_VALIDATION=1 (better for perf captures)")
     ap.add_argument("--no-zip", action="store_true")
     args = ap.parse_args()

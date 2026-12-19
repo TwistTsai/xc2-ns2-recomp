@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -561,8 +562,16 @@ _CPU_VARIANTS = {}
 
 def package_tools(repo):
     """(python, zig, xc2_rt.lib) when repo is a release package, else None."""
-    py = repo / "tools" / "python" / "python.exe"
-    zig = repo / "tools" / "build" / "zig" / "zig.exe"
+    py = repo / "tools" / "python" / ("python.exe" if os.name == "nt" else "bin/python3")
+    if not py.is_file():
+        alt = repo / "tools" / "python" / ("bin/python3" if os.name == "nt" else "python.exe")
+        if alt.is_file():
+            py = alt
+    zig = repo / "tools" / "build" / "zig" / ("zig.exe" if os.name == "nt" else "zig")
+    if not zig.is_file():
+        alt = repo / "tools" / "build" / "zig" / ("zig" if os.name == "nt" else "zig.exe")
+        if alt.is_file():
+            zig = alt
     lib = repo / "runtime" / "xc2_rt.lib"
     if py.is_file() and zig.is_file() and lib.is_file():
         return py, zig, lib
@@ -726,6 +735,9 @@ def resolve_python(payload):
     Order: <payload>/tools/python/python.exe (what a package ships and where the migration just put it), then
     XC2_PYTHON if it still resolves (the launcher and new-test-install.ps1 export it), then sys.executable.
     """
+    cand = Path(payload) / "tools" / "python" / "bin" / "python3"
+    if cand.is_file():
+        return cand
     cand = Path(payload) / "tools" / "python" / "python.exe"
     if cand.is_file():
         return cand
@@ -733,6 +745,301 @@ def resolve_python(payload):
     if env and Path(env).is_file():
         return Path(env)
     return Path(sys.executable)
+
+
+# ---- Linux runner and game-path helpers (mirrors launcher/src-tauri/src/play.rs) -------------------------------
+IS_WIN = os.name == "nt"
+RUNNER_WORDS = None  # resolved in main(); None means resolve lazily from XC2_RUNNER / auto
+
+# Environment values the Windows runtime reads as paths. Player-side code keeps host paths for opening logs
+# and reports, while the game process gets Z:/... for absolute Linux paths.
+GAME_PATH_ENV = (
+    "NXRT_FS_EXEFS", "NXRT_FS_MODS", "NXRT_FS_ROMFS", "NXRT_FS_SAVE_DIR", "NXRT_INI",
+    "NXRT_LAUNCHER_DIR", "NXRT_LOG", "NXRT_NVN_FRAME_CSV", "NXRT_NVN_BC7_CACHE",
+    "NXRT_NVN_SHADER_CACHE", "NXRT_NVN_DUMP_MISSING", "NXRT_NVN_HOT_STATE_FILE",
+    "NXRT_NVN_SKIP_FS_FILE", "NXRT_NVN_SHOT_DIR", "NXRT_NVN_DUMP_INT_OUT",
+    "NXRT_DLSS_HOT_FILE", "NXRT_GFX_SCREENSHOT", "NXRT_ALBUM_DIR", "NXRT_FATAL_REPORT_PATH",
+    "NXRT_PL_FONT_DIR", "NXRT_PROMPTS_DIR", "NXRT_AUDIO_WAV_DUMP", "NXRT_TEX_OVERRIDE_DIR",
+    "NXRT_FILM_DUMP", "NXRT_FS_TRACE_STACK_FILE", "NXRT_AOC_DIR",
+)
+
+
+def to_game_path(p):
+    """A host path as xc2_boot.exe (a Windows binary) sees it: native on Windows, Z:/... for absolute
+    Linux paths. Relative paths (including __safe_mode_no_mods__) stay exactly as given."""
+    s = str(p).replace("\\", "/")
+    if IS_WIN or s.startswith(("Z:", "z:")) or not s.startswith("/"):
+        return s
+    return "Z:" + s
+
+
+def _vdf_values(text, key):
+    quoted = '"%s"' % key
+    out = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith(quoted):
+            continue
+        rest = s[len(quoted):].strip()
+        if len(rest) >= 2 and rest[0] == '"' and rest[-1] == '"':
+            out.append(rest[1:-1].replace("\\\\", "\\"))
+    return out
+
+
+def _launcher_data():
+    value = os.environ.get("RECOMPLAUNCHER_DATA")
+    return Path(value) if value and os.path.isabs(value) else None
+
+
+def _wine_prefix():
+    if os.environ.get("WINEPREFIX"):
+        return None
+    data = _launcher_data()
+    return data / "wine" if data else None
+
+
+def _steam_proton_words():
+    home = os.environ.get("HOME")
+    if not home:
+        return None
+    home_p = Path(home)
+    root = libs = None
+    for rel in (".local/share/Steam", ".steam/steam", ".steam/root",
+                ".var/app/com.valvesoftware.Steam/.local/share/Steam"):
+        cand = home_p / rel
+        if not cand.exists():
+            continue
+        try:
+            cand = cand.resolve(strict=True)
+        except OSError:
+            continue
+        vdf = cand / "steamapps" / "libraryfolders.vdf"
+        if not vdf.is_file():
+            continue
+        root = cand
+        libs = []
+        for raw in [str(cand)] + _vdf_values(vdf.read_text(encoding="utf-8", errors="replace"), "path"):
+            try:
+                lib = Path(raw).resolve(strict=True)
+            except OSError:
+                continue
+            if (lib / "steamapps").is_dir() and lib not in libs:
+                libs.append(lib)
+        break
+    if root is None:
+        return None
+    override = os.environ.get("PROTON_DIR")
+    if override:
+        pdir = Path(override) if (Path(override) / "proton").is_file() else None
+    else:
+        found = []
+        for lib in libs:
+            common = lib / "steamapps" / "common"
+            if not common.is_dir():
+                continue
+            for entry in common.iterdir():
+                if entry.name.startswith("Proton") and (entry / "proton").is_file():
+                    found.append(entry)
+        pdir = None
+        if found:
+            def rank(entry):
+                if "Experimental" in entry.name:
+                    return (2, [])
+                nums = [int(x) for x in re.findall(r"\d+", entry.name)]
+                return (1 if nums else 0, nums)
+            pdir = max(found, key=rank)
+    if pdir is None:
+        return None
+    launcher = _launcher_data()
+    if launcher:
+        data = launcher / "proton"
+    else:
+        xdg = os.environ.get("XDG_DATA_HOME")
+        base = Path(xdg) if xdg and os.path.isabs(xdg) else home_p / ".local" / "share"
+        data = base / "xc2-ns2-recomp" / "proton"
+    data.mkdir(parents=True, exist_ok=True)
+    words = ["STEAM_COMPAT_DATA_PATH=%s" % data,
+             "STEAM_COMPAT_CLIENT_INSTALL_PATH=%s" % root]
+    manifest_p = pdir / "toolmanifest.vdf"
+    manifest = manifest_p.read_text(encoding="utf-8", errors="replace") if manifest_p.is_file() else ""
+    appids = _vdf_values(manifest, "require_tool_appid")
+    if appids:
+        for lib in libs:
+            acf_p = lib / "steamapps" / ("appmanifest_%s.acf" % appids[0])
+            if not acf_p.is_file():
+                continue
+            dirs = _vdf_values(acf_p.read_text(encoding="utf-8", errors="replace"), "installdir")
+            if not dirs:
+                continue
+            entry = lib / "steamapps" / "common" / dirs[0] / "_v2-entry-point"
+            if entry.is_file():
+                words.extend([str(entry), "--verb=waitforexitandrun", "--"])
+                break
+    words.extend([str(pdir / "proton"), "waitforexitandrun"])
+    return words
+
+
+def resolve_runner(spec):
+    """Runner words for xc2_boot.exe on Linux (leading KEY=VALUE assignments plus command)."""
+    if IS_WIN:
+        return []
+    spec = (spec or "").strip()
+    if not spec or spec == "auto":
+        w = _steam_proton_words()
+        if w:
+            return w
+        for name in ("umu-run", "wine"):
+            found = shutil.which(name)
+            if found:
+                prefix = _wine_prefix()
+                return ([f"WINEPREFIX={prefix}"] if prefix else []) + [found]
+        return []
+    if spec == "proton":
+        return _steam_proton_words() or []
+    if spec in ("umu", "umu-run"):
+        found = shutil.which("umu-run")
+        if found:
+            prefix = _wine_prefix()
+            return ([f"WINEPREFIX={prefix}"] if prefix else []) + [found]
+        return []
+    if spec == "wine":
+        found = shutil.which("wine")
+        if found:
+            prefix = _wine_prefix()
+            return ([f"WINEPREFIX={prefix}"] if prefix else []) + [found]
+        return []
+    return shlex.split(spec)
+
+
+def _split_runner(words):
+    env = {}
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if "=" in w:
+            k, v = w.split("=", 1)
+            if k and "/" not in k:
+                env[k] = v
+                i += 1
+                continue
+        break
+    return env, words[i:]
+
+
+def _is_umu(cmd_words):
+    it = iter(cmd_words)
+    in_env = False
+    for w in it:
+        if not in_env and w == "env":
+            in_env = True
+            continue
+        if in_env and w in ("-u", "--unset"):
+            next(it, None)
+            continue
+        if not (in_env and w.startswith("-")) and "=" not in w:
+            return Path(w).name == "umu-run"
+    return False
+
+
+def _ini_linux_dirs(ini_path):
+    dirs = [Path(ini_path).parent.resolve()]
+    if not ini_path.is_file():
+        return dirs
+    sec = ""
+    for raw in ini_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line[0] in ";#":
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            sec = line[1:-1].strip().lower()
+            continue
+        if "=" not in line:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        key = (sec, k.lower())
+        if key in (("fs", "romfs"), ("fs", "exefs"), ("fs", "mods"), ("fs", "save_dir"), ("aoc", "dir"), ("nvn", "bc7_cache")):
+            p = v.replace("\\", "/")
+            if p.startswith(("Z:", "z:")):
+                p = p[2:]
+            if p.startswith("/"):
+                dirs.append(Path(p))
+        elif key == ("nvn", "shader_cache"):
+            p = v.replace("\\", "/")
+            if p.startswith(("Z:", "z:")):
+                p = p[2:]
+            if p.startswith("/"):
+                dirs.append(Path(p).parent)
+    return dirs
+
+
+def _container_mounts(dirs):
+    home = Path(os.environ["HOME"]).resolve() if os.environ.get("HOME") else None
+    shared = (Path("/mnt"), Path("/media"), Path("/run/media"))
+    kept = []
+    for d in dirs:
+        try:
+            d = d.resolve()
+        except OSError:
+            pass
+        s = str(d)
+        if not s.startswith("/") or ":" in s:
+            continue
+        if any(d == sh or sh in d.parents for sh in shared):
+            continue
+        if home is not None and (d == home or home in d.parents):
+            continue
+        if any(d == k or k in d.parents for k in kept):
+            continue
+        kept = [k for k in kept if not (k == d or d in k.parents)]
+        kept.append(d)
+    return ":".join(str(p) for p in kept) if kept else None
+
+
+def _game_command(exe, args, env, install):
+    """Build the command and environment that start xc2_boot.exe through the Linux runner.
+
+    PE arguments and environment paths are converted to the game's view (Z:/...), while `env` itself and
+    the caller's paths stay host paths. Returns (argv, full_env)."""
+    global RUNNER_WORDS
+    if RUNNER_WORDS is None:
+        RUNNER_WORDS = resolve_runner(os.environ.get("XC2_RUNNER", ""))
+    runner_env, runner_cmd = _split_runner(list(RUNNER_WORDS))
+    full = os.environ.copy()
+    full.update(env)
+    full.update(runner_env)
+    host_paths = {k: v for k, v in full.items() if k in GAME_PATH_ENV and v}
+    if runner_cmd:
+        if "STEAM_COMPAT_MOUNTS" not in full:
+            mount_dirs = _ini_linux_dirs(Path(install) / "nxrt.ini") + [Path(install), Path(exe).parent]
+            for v in host_paths.values():
+                if str(v).startswith("/"):
+                    mount_dirs.append(Path(v))
+            mounts = _container_mounts(mount_dirs)
+            if mounts:
+                full["STEAM_COMPAT_MOUNTS"] = mounts
+        if _is_umu(runner_cmd) and "GAMEID" not in full:
+            full["GAMEID"] = "0"
+    for k in GAME_PATH_ENV:
+        if full.get(k):
+            full[k] = to_game_path(full[k])
+    pe_args = []
+    prev = None
+    for a in args:
+        if prev in ("--exefs", "--log"):
+            pe_args.append(to_game_path(a))
+        else:
+            pe_args.append(str(a))
+        prev = a
+    cmd = (runner_cmd + [str(exe)] if runner_cmd else [str(exe)]) + pe_args
+    return cmd, full
+
+
+def _harness_path(repo):
+    base = Path(repo) / "tools" / "spirv_harness"
+    for name in ("spirv_harness.exe", "spirv_harness"):
+        if (base / name).is_file():
+            return base / name
+    return base / ("spirv_harness.exe" if IS_WIN else "spirv_harness")
 
 
 def payload_root_of(repo):
@@ -895,13 +1202,17 @@ def cpu_variant(zig):
 def step_doctor_package(r, repo, tools):
     started = r.step("doctor")
     py, zig, lib = tools
-    rc = r.run([str(py), "-c", "import capstone, lz4.block, zstandard, nxrecomp"])
+    rc = r.run([str(py), "-c", "import capstone, lz4.block, zstandard, numpy, nxrecomp; from PIL import Image"])
     if rc != 0:
-        return r.end_step("doctor", started, False, "the bundled Python cannot import the lifter (capstone/lz4/zstandard/nxrecomp)")
+        return r.end_step("doctor", started, False,
+                          "the bundled Python cannot import its packages (capstone/lz4/zstandard/numpy/pillow/nxrecomp)")
     r.log("  python %s" % py)
     r.log("  zig    %s (%s)" % (zig, cpu_variant(zig)))
     r.log("  runtime %s" % lib)
-    val = repo / "tools" / "spirv-val" / "spirv-val.exe"
+    harness = _harness_path(repo)
+    if harness.is_file():
+        r.log("  harness %s" % harness)
+    val = repo / "tools" / "spirv-val" / ("spirv-val.exe" if IS_WIN else "spirv-val")
     if val.is_file():
         r.log("  spirv-val %s (optional; package setup skips per-shader validation)" % val)
     return r.end_step("doctor", started, True, "the package carries everything")
@@ -1537,7 +1848,11 @@ def write_guest_names(r, repo, install, lift):
     # the names stay mangled - still searchable, still better than f_<VA>.
     shown = {}
     mangled = sorted({name for _, _, name in entries if name.startswith("_Z")})
-    cxxfilt = repo / "tools" / "cxxfilt" / "llvm-cxxfilt.exe"
+    cxxfilt = repo / "tools" / "cxxfilt" / ("llvm-cxxfilt.exe" if IS_WIN else "llvm-cxxfilt")
+    if not cxxfilt.is_file():
+        alt = repo / "tools" / "cxxfilt" / ("llvm-cxxfilt" if IS_WIN else "llvm-cxxfilt.exe")
+        if alt.is_file():
+            cxxfilt = alt
     if mangled and cxxfilt.is_file():
         try:
             proc = subprocess.run([str(cxxfilt), "--no-params"], input="\n".join(mangled), capture_output=True,
@@ -1551,7 +1866,7 @@ def write_guest_names(r, repo, install, lift):
         except (OSError, subprocess.SubprocessError) as e:
             r.log("  guest names: llvm-cxxfilt failed (%s); keeping mangled" % e)
     elif mangled:
-        r.log("  guest names: no tools/cxxfilt/llvm-cxxfilt.exe; keeping mangled names")
+        r.log("  guest names: no tools/cxxfilt/%s; keeping mangled names" % cxxfilt.name)
     if r.dry:
         return len(entries)
     dest = install / "xc2_boot.names"
@@ -1993,6 +2308,30 @@ def _is_reparse_point(p):
 
 
 def junction(link, target, r):
+    if not IS_WIN:
+        if link.is_symlink():
+            try:
+                if os.path.realpath(link) == os.path.realpath(target):
+                    return 0
+            except OSError:
+                pass
+            if not r.dry:
+                try:
+                    link.unlink()
+                except OSError:
+                    pass
+        elif link.exists():
+            return 0                                    # a real folder (a dump placed there by hand): leave it alone
+        r.log("  linking %s -> %s" % (link, target))
+        if r.dry:
+            return 0
+        link.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(str(target), str(link), target_is_directory=True)
+            return 0
+        except OSError as exc:
+            r.log("  could not link %s: %s" % (link, exc))
+            return 1
     # A moved install leaves these junctions pointing at the old absolute path (mklink /J stores an absolute target).
     # `link.exists()» is then False - the target is gone - and `is_symlink()» is False, because a junction is not a
     # symlink, so the old code went on to mklink and that failed: the reparse point was still there. Setup then said
@@ -2324,7 +2663,7 @@ def step_shaders_package(r, repo, install, py, jobs):
     """
     started = r.step("shaders")
     spirv = install / "shader_cache" / "spirv"
-    harness = repo / "tools" / "spirv_harness" / "spirv_harness.exe"
+    harness = _harness_path(repo)
     # Two halves, two markers: results.tsv says the archive was walked, "prefilled" says the headless run named what no
     # file contains. They are separate on purpose - a setup that dies between them used to look finished (12,132 in the
     # cache, 5 missing, black title) and every later setup skipped the step entirely.
@@ -2462,12 +2801,15 @@ def step_shaders_package(r, repo, install, py, jobs):
         patched = install / "build" / "exefs-patched"
         exefs_dir = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
         env = launch_env(install)
+        env["NXRT_INI"] = str(install / "nxrt.ini")
         env["NXRT_NVN_SHADER_CACHE"] = str(spirv)
+        env["NXRT_LAUNCHER_DIR"] = str(install)
         r.log("  precompiling GPU pipeline cache from %s..." % programs.name)
         r.note_progress("precompiling GPU pipeline cache")
-        rc = r.run([str(exe), "--exefs", str(exefs_dir), "--link", "host", "--gfx", "headless",
-                    "--prepare-shaders", "--log", str(install / "setup" / "prepare.log")],
-                   cwd=install, env=env)
+        cmd, pe_env = _game_command(exe, ["--exefs", str(exefs_dir), "--link", "host", "--gfx", "headless",
+                                          "--prepare-shaders", "--log", str(install / "setup" / "prepare.log")],
+                                    env, install)
+        rc = r.run(cmd, cwd=install, env=pe_env)
         if rc != 0:
             r.log("  pipeline precompile returned exit %d (will retry automatically on launch)" % rc)
     return r.end_step("shaders", started, True)
@@ -2647,7 +2989,7 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     errlog = install / "setup" / "prefill.err.txt"
     patched = install / "build" / "exefs-patched"
     exefs_dir = patched if (patched / "m3_state.json").is_file() and (patched / "main").is_file() else install / "exefs"
-    argv = [str(exe), "--exefs", str(exefs_dir), "--link", "host", "--gfx", "headless", "--log", str(log)]
+    pe_args = ["--exefs", str(exefs_dir), "--link", "host", "--gfx", "headless", "--log", str(log)]
     # rtld and main are the two modules every build loads first; a copy that lost them (an upgrade that moved the
     # ExeFS, a half-finished junction) fails inside the loader, and the loader's message used to be discarded with
     # stderr - so the pass looked like a crash with no cause (issue #122). Say it here instead.
@@ -2656,9 +2998,10 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
         r.log("  prefill: the ExeFS at %s is missing %s" % (exefs_dir, ", ".join(absent)))
         return "the ExeFS the prefill loads from is incomplete (%s missing in %s)" % (", ".join(absent), exefs_dir)
     r.log("  prefill: the game runs headless for up to %d s to name the blocks no file contains" % seconds)
-    full = os.environ.copy()
-    full.update(launch_env(install))
-    full.update(env)
+    game_env = launch_env(install)
+    game_env["NXRT_INI"] = str(install / "nxrt.ini")
+    game_env["NXRT_LAUNCHER_DIR"] = str(install)
+    game_env.update(env)
     # The runtime writes its own log file; stderr carries what cannot reach it, which is exactly the fatal line a
     # start-up failure prints (die(): "module file not found: <exefs>\\rtld"). It used to go to DEVNULL, so a crash
     # reached the setup page as a bare exit code and the reason was lost (issue #122).
@@ -2668,7 +3011,8 @@ def prefill_package(r, repo, install, py, harness, spirv, seconds=120, jobs=0):
     except OSError:
         errfile = subprocess.DEVNULL
     try:
-        p = subprocess.Popen(argv, cwd=str(install), env=full,
+        cmd, full = _game_command(exe, pe_args, game_env, install)
+        p = subprocess.Popen(cmd, cwd=str(install), env=full,
                              stdout=subprocess.DEVNULL, stderr=errfile)
     except OSError as e:
         if hasattr(errfile, "close"):
@@ -3037,8 +3381,9 @@ def main():
             if package_tools(repo) is not None:
                 out["reason"] = "the payload is still in the flat layout: the migration did not finish"
             else:
-                out["reason"] = ("not a release package: tools/python/python.exe, tools/build/zig/zig.exe "
-                                 "or runtime/xc2_rt.lib is missing")
+                py_rel, zig_rel = (("tools/python/python.exe", "tools/build/zig/zig.exe") if IS_WIN
+                                   else ("tools/python/bin/python3", "tools/build/zig/zig"))
+                out["reason"] = ("not a release package: %s, %s or runtime/xc2_rt.lib is missing" % (py_rel, zig_rel))
             # stdout carries the JSON the launcher parses; a human watching the console gets the same line.
             sys.stderr.write("migrate-layout: %s\n" % out["reason"])
         print(json.dumps(out, sort_keys=True))
@@ -3084,8 +3429,8 @@ def main():
         return restart_from_payload(repo, sys.argv[1:])
     r.log("layout  %s" % repo)
     PYTHON_EXE = resolve_python(repo)
-    if (repo / "tools" / "python" / "python.exe").is_file():
-        # The launcher exports <root>/tools/python/python.exe on every start, so an install that was migrated by an
+    if PYTHON_EXE.is_file():
+        # The launcher exports <root>/tools/python/... on every start, so an install that was migrated by an
         # earlier run still hands this process a dead path. Children inherit the variable; point it at the real one.
         os.environ["XC2_PYTHON"] = str(PYTHON_EXE)
 
@@ -3108,7 +3453,10 @@ def main():
         # "unpack the package again".
         if a.package or repo.name.lower() == "app":
             r.log("ERROR   %s is a release install but the package payload is incomplete" % repo)
-            r.log("        expected tools/python/python.exe, tools/build/zig/zig.exe and runtime/xc2_rt.lib")
+            if IS_WIN:
+                r.log("        expected tools/python/python.exe, tools/build/zig/zig.exe and runtime/xc2_rt.lib")
+            else:
+                r.log("        expected tools/python/bin/python3, tools/build/zig/zig and runtime/xc2_rt.lib")
             r.log("        unpack the release package again over this folder; nothing was changed")
             r.write_status(state="error", note="the package payload is incomplete")
             return 2

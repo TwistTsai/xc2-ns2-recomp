@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Launcher for the fefw recomp (fefw.exe). It works on a checkout of this repository: it reads the player's own dump, runs the
-//! repository's own lift and build scripts on this PC, writes fefw.ini in a run folder and starts the game. It ships no game files.
+//! Launcher for the XC2 NS2 recompilation (xc2_boot.exe). It works on a checkout of this repository: it reads the player's own dump,
+//! runs the repository's own lift and build scripts on this PC, writes nxrt.ini in a run folder and starts the game. It ships no game files.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod arh;
@@ -37,14 +37,14 @@ struct Config {
     repo_dir: String,
     /// The dump folder the player picked (exefs/ and romfs/, or base/ and updates/).
     dump_dir: String,
-    /// Where fefw.ini, controls.ini, the log and the saves live. Empty: <repo>/work/play.
+    /// Where nxrt.ini, controls.ini, the log and the saves live. Empty: <repo>/work/play.
     game_dir: String,
     /// Build processes. 0: one fewer than the CPU threads.
     jobs: u32,
     minimize_on_play: bool,
     /// do not ask GitHub for a newer release when the launcher starts
     skip_update_check: bool,
-    /// Linux: the command that starts fefw.exe (Wine or Proton, e.g. `umu-run` or `wine`). Empty: Steam's own Proton if it is
+    /// Linux: the command that starts xc2_boot.exe (Wine or Proton, e.g. `umu-run` or `wine`). Empty: Steam's own Proton if it is
     /// installed, else umu-run, else wine. Unused on Windows.
     runner: String,
     /// The launcher's own interface language ("en", "zh", or the code of a language pack in locales/). Empty: English.
@@ -61,13 +61,49 @@ fn load_config(app: &AppHandle) -> Config {
     config_path(app).ok().and_then(|p| fs::read_to_string(p).ok()).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
 }
 
-pub(crate) fn exe_dir() -> PathBuf {
-    // an AppImage runs from a temporary mount: the package is the folder the .AppImage file is in
+#[cfg(target_os = "linux")]
+fn is_package_dir(dir: &Path) -> bool {
+    payload_python(dir).is_some() || payload_python(&app_dir(dir)).is_some()
+}
+
+fn resolve_exe_dir(current_exe: Option<&Path>, appdir: Option<&Path>, appimage: Option<&Path>) -> PathBuf {
     #[cfg(target_os = "linux")]
-    if let Some(d) = std::env::var_os("APPIMAGE").map(PathBuf::from).and_then(|p| p.parent().map(|d| d.to_path_buf())) {
-        return d;
+    {
+        // RecompLauncher (and --appimage-extract) unpacks the AppImage into the install folder, putting the binary at
+        // <install>/usr/bin/xc2-launcher with the payload at <install>/ or <install>/app, and no own $APPIMAGE.
+        if let Some(exe) = current_exe {
+            if let Some(bin) = exe.parent() {
+                if bin.file_name() == Some(std::ffi::OsStr::new("bin")) {
+                    if let Some(usr) = bin.parent() {
+                        if usr.file_name() == Some(std::ffi::OsStr::new("usr")) {
+                            if let Some(root) = usr.parent() {
+                                if is_package_dir(root) {
+                                    return root.to_path_buf();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(dir) = appdir.filter(|d| !d.as_os_str().is_empty() && is_package_dir(d)) {
+            return dir.to_path_buf();
+        }
+        // Mounted .AppImage: runs from a temporary mount, while the package sits next to the .AppImage file.
+        if let Some(d) = appimage.filter(|p| !p.as_os_str().is_empty()).and_then(|p| p.parent()).filter(|d| !d.as_os_str().is_empty()) {
+            return d.to_path_buf();
+        }
     }
-    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| PathBuf::from("."))
+    #[cfg(not(target_os = "linux"))]
+    let _ = (appdir, appimage);
+    current_exe.and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub(crate) fn exe_dir() -> PathBuf {
+    let current_exe = std::env::current_exe().ok();
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+    let appimage = std::env::var_os("APPIMAGE").map(PathBuf::from);
+    resolve_exe_dir(current_exe.as_deref(), appdir.as_deref(), appimage.as_deref())
 }
 
 /// The folder a migrated package install keeps its program files in: <install root>/app (#92 phase 2). The root itself
@@ -786,6 +822,7 @@ fn start_setup(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), S
     let shared = state.inner().clone();
     shared.cancel.store(false, Ordering::SeqCst);
     let jobs = jobs_of(&cfg);
+    let runner = cfg.runner.clone();
     std::thread::spawn(move || {
         let a1 = app.clone();
         let a2 = app.clone();
@@ -795,7 +832,7 @@ fn start_setup(app: AppHandle, state: State<Arc<setup::Shared>>) -> Result<(), S
         let emit_log = move |lines: Vec<String>| {
             let _ = a2.emit("setup-log", lines);
         };
-        let end = setup::run(&shared, &p, jobs, &emit, &emit_log);
+        let end = setup::run(&shared, &p, jobs, &runner, &emit, &emit_log);
         let _ = app.emit("setup-status", end);
     });
     Ok(())
@@ -833,7 +870,7 @@ fn start_play(app: &AppHandle, safe_mode: bool, close_on_exit: bool) -> Result<(
     play::start(app, &p, &exe_dir(), cfg.minimize_on_play, &cfg.runner, safe_mode, close_on_exit)
 }
 
-/// Linux: whether Steam is installed and the shortcut to fefw.exe exists.
+/// Linux: whether Steam is installed and the shortcut to xc2_boot.exe exists.
 #[tauri::command]
 async fn steam_status(app: AppHandle) -> steam::State {
     // off the main thread: it reads the dump folder and walks /proc
@@ -849,7 +886,7 @@ async fn steam_status(app: AppHandle) -> steam::State {
     .unwrap_or(none)
 }
 
-/// Linux: adds fefw.exe to Steam as a non-Steam game. Steam has to be closed for that: when it runs, the player is asked first.
+/// Linux: adds xc2_boot.exe to Steam as a non-Steam game. Steam has to be closed for that: when it runs, the player is asked first.
 #[tauri::command]
 async fn add_to_steam(app: AppHandle) -> Result<String, String> {
     use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
@@ -857,7 +894,7 @@ async fn add_to_steam(app: AppHandle) -> Result<String, String> {
     let p = paths(&cfg)?;
     let exe = p.exe();
     if !exe.is_file() {
-        return Err("fefw.exe is not built yet. Run Set up first.".into());
+        return Err("xc2_boot.exe is not built yet. Run Set up first.".into());
     }
     let close = if steam::state(&exe).running {
         app.dialog()
@@ -872,10 +909,10 @@ async fn add_to_steam(app: AppHandle) -> Result<String, String> {
     if steam::state(&exe).running && !close {
         return Err("Not added: Steam is still running.".into());
     }
-    // the upscaler DLLs next to the launcher: fefw.exe finds them by itself when the run folder is the install folder
+    // the upscaler DLLs next to the launcher: xc2_boot.exe finds them by itself when the run folder is the install folder
     let launcher_dir = (p.game_dir != exe_dir()).then(|| dump::game_path(&exe_dir()));
     let game_dir = p.game_dir.clone();
-    // what fefw.ini points the game at, for Flatpak Steam's sandbox
+    // what nxrt.ini points the game at, for Flatpak Steam's sandbox
     let mut reads = vec![p.game_dir.clone(), p.romfs.clone(), p.plain_exefs(), exe_dir()];
     reads.extend(p.dlc.clone());
     tauri::async_runtime::spawn_blocking(move || steam::add(&exe, &game_dir, launcher_dir.as_deref(), &reads, close)).await.map_err(|e| e.to_string())?
@@ -1321,7 +1358,11 @@ fn read_tex_pack_log(app: AppHandle) -> Result<tex_packs::TexPackLogView, String
 fn open_setup_log(app: AppHandle) -> Result<(), String> {
     let cfg = load_config(&app);
     let repo = need_repo(&cfg)?;
-    let log = if package_tools().is_some() { game_dir_of(&cfg, &repo).join("setup.log") } else { repo.join("work").join("setup.log") };
+    let log = if package_tools().is_some() {
+        game_dir_of(&cfg, &repo).join("setup").join("setup.log")
+    } else {
+        repo.join("work").join("setup.log")
+    };
     if !log.is_file() {
         return Err("There is no setup log yet.".into());
     }
@@ -1336,9 +1377,10 @@ fn start_report(app: AppHandle) -> Result<String, String> {
     let repo = need_repo(&cfg)?;
     let dir = game_dir_of(&cfg, &repo);
     let (py, script) = if let Some(tools) = package_tools() {
-        (tools.join("python").join("python.exe"), tools.join("report.py"))
+        (setup::package_python(&tools), tools.join("report.py"))
     } else {
-        let py = std::env::var_os("XC2_PYTHON").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("python"));
+        let default = if cfg!(windows) { "python" } else { "python3" };
+        let py = std::env::var_os("XC2_PYTHON").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(default));
         (py, repo.join("tools").join("report.py"))
     };
     if !script.is_file() {
@@ -1348,6 +1390,9 @@ fn start_report(app: AppHandle) -> Result<String, String> {
     fs::create_dir_all(&reports).map_err(|e| e.to_string())?;
     let mut c = std::process::Command::new(&py);
     c.arg(&script).current_dir(&dir);
+    if !cfg.runner.trim().is_empty() {
+        c.env("XC2_RUNNER", cfg.runner.trim());
+    }
     if package_tools().is_some() {
         c.env("XC2_REPORT_INPUTS", play::report_inputs(&dir, &exe_dir())?);
     }
@@ -1558,10 +1603,25 @@ fn cancel_fsr_download(state: State<'_, Arc<fsr::Shared>>) {
 /// Starts the (new) launcher from the install folder and closes this one.
 #[tauri::command]
 fn restart_launcher(app: AppHandle) -> Result<(), String> {
-    let exe = match std::env::var_os("APPIMAGE") {
-        Some(a) if !cfg!(windows) => PathBuf::from(a),
-        _ => exe_dir().join(if cfg!(windows) { "xc2-launcher.exe" } else { "xc2-launcher" }),
+    #[cfg(target_os = "linux")]
+    let exe = {
+        let root = exe_dir();
+        let apprun = root.join("AppRun");
+        if apprun.is_file() {
+            apprun
+        } else if let Some(a) = std::env::var_os("APPIMAGE").map(PathBuf::from).filter(|p| p.is_file()) {
+            a
+        } else {
+            let local = root.join("xc2-launcher");
+            if local.is_file() {
+                local
+            } else {
+                root.join("usr").join("bin").join("xc2-launcher")
+            }
+        }
     };
+    #[cfg(not(target_os = "linux"))]
+    let exe = exe_dir().join("xc2-launcher.exe");
     let mut c = std::process::Command::new(&exe);
     setup::host_env(&mut c); // not this AppImage's environment: its mount goes away when this launcher exits
     c.current_dir(exe_dir()).spawn().map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
@@ -1779,6 +1839,34 @@ mod tests {
         assert_eq!(payload_python(&flat).unwrap(), flat.join("tools/python/bin/python3"));
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&flat);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolve_exe_dir_handles_unpacked_and_mounted_appimage() {
+        let base = tmp_root("exe-dir");
+        let install = base.join("install");
+        std::fs::create_dir_all(install.join("app/tools/python/bin")).unwrap();
+        std::fs::write(install.join("app/tools/python/bin/python3"), b"x").unwrap();
+        let unpacked_exe = install.join("usr/bin/xc2-launcher");
+        std::fs::create_dir_all(unpacked_exe.parent().unwrap()).unwrap();
+        std::fs::write(&unpacked_exe, b"x").unwrap();
+
+        // 1. Unpacked AppImage (RecompLauncher): $APPIMAGE unset
+        assert_eq!(resolve_exe_dir(Some(&unpacked_exe), Some(&install), None), install);
+        // 2. Unpacked AppImage with a leaked parent $APPIMAGE (e.g. RecompLauncher's own AppImage)
+        let foreign_appimage = base.join("other/RecompLauncher.AppImage");
+        assert_eq!(resolve_exe_dir(Some(&unpacked_exe), None, Some(&foreign_appimage)), install);
+        // 3. Mounted .AppImage (/tmp/.mount_.../usr/bin/xc2-launcher)
+        let mount = base.join("mount");
+        let mounted_exe = mount.join("usr/bin/xc2-launcher");
+        let own_appimage = install.join("xc2-launcher.AppImage");
+        assert_eq!(resolve_exe_dir(Some(&mounted_exe), Some(&mount), Some(&own_appimage)), install);
+        // 4. Dev build (no package payload, no $APPIMAGE)
+        let dev_exe = base.join("checkout/target/debug/xc2-launcher");
+        assert_eq!(resolve_exe_dir(Some(&dev_exe), None, None), base.join("checkout/target/debug"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

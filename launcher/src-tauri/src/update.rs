@@ -512,7 +512,11 @@ fn iso8601_utc(secs: u64) -> String {
 /// is used as it is. The stage is thrown away when anything fails, so a half-assembled tree never reaches the install.
 fn assemble_app(top: &Path) -> Result<PathBuf, String> {
     let app = top.join("app");
-    if app.join("tools").join("python").join("python.exe").is_file() {
+    let has_python = |root: &Path| {
+        root.join("tools").join("python").join("python.exe").is_file()
+            || root.join("tools").join("python").join("bin").join("python3").is_file()
+    };
+    if has_python(&app) {
         // a package that already ships app/ carries its own marker; keep it in step with the version at the root anyway, so
         // the install never records a version the package does not have
         write_payload_marker(top, &app);
@@ -532,7 +536,7 @@ fn assemble_app(top: &Path) -> Result<PathBuf, String> {
             rename_retry(&src, &app.join(name)).map_err(|e| format!("cannot move {} into {}: {e}", src.display(), app.display()))?;
             moved.push(name);
         }
-        if moved.is_empty() && !app.join("tools").join("python").join("python.exe").is_file() {
+        if moved.is_empty() && !has_python(&app) {
             return Err(format!("the package has no payload to install (no {} under {})", PAYLOAD_DIRS.join("/, "), top.display()));
         }
         Ok(())

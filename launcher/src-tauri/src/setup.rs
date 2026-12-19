@@ -6,12 +6,12 @@
 //! Steps, in order (each is skipped when its output is already there and current, so Set up after a pause continues):
 //!   python   tools/.venv with recomp/requirements.txt (uv)
 //!   exefs    game/dump/exefs: the dump's NSOs, `main` written uncompressed (tools/nso/prepare_exefs.py)
-//!   lift     work/build/fefw/fefw_*.lib: lift and compile the six modules (recomp/scripts/build_game.cmd fefw)
+//!   lift     work/build/xc2/xc2_*.lib: lift and compile the modules (checkout mode)
 //!   textures tools/textures/third_party: astc-encoder and bc7enc sources for the ASTC to BC7 transcoder (fetch_third_party.ps1)
-//!   exe      game-build/fefw/build/release/fefw.exe (game-build/scripts/build_fefw.ps1)
+//!   exe      xc2/build/301/boot/xc2_boot.exe (tools/build/build-release.ps1)
 //!   harness  the shader translator (tools/shaders: Ryujinx sources staged, dotnet build)
 //!   shaders  work/shaders/spirv: shaders found in the romfs and main, translated to SPIR-V
-//!   ini      fefw.ini in the run folder (settings.rs)
+//!   ini      nxrt.ini in the run folder (settings.rs)
 //! Pause kills the running step's process tree; the build tools keep finished work (ninja, the harness's results.tsv).
 
 use serde::Serialize;
@@ -66,7 +66,7 @@ pub struct Paths {
     /// the dump's dlc/ folder (add-on content the player dumped), when it holds any
     pub dlc: Option<PathBuf>,
     pub game_dir: PathBuf,
-    /// the release package's tools/ folder (tools/build/fefw_build.py next to the launcher); None in a checkout
+    /// the release package's tools/ folder (tools/spirv_harness, tools/python, tools/build/zig); None in a checkout
     pub package: Option<PathBuf>,
 }
 
@@ -84,16 +84,15 @@ impl Paths {
         if let Some(p) = std::env::var_os("XC2_PYTHON") {
             return PathBuf::from(p);
         }
-        match &self.package {
-            Some(t) => package_python(t),
-            None => {
-                let venv = self.repo.join("tools").join(".venv").join("Scripts").join("python.exe");
-                if venv.is_file() {
-                    venv
-                } else {
-                    python_path().unwrap_or_else(|| PathBuf::from("python"))
-                }
-            }
+        let venv = if cfg!(windows) {
+            self.repo.join("tools").join(".venv").join("Scripts").join("python.exe")
+        } else {
+            self.repo.join("tools").join(".venv").join("bin").join("python3")
+        };
+        if venv.is_file() {
+            venv
+        } else {
+            python_path().unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "python" } else { "python3" }))
         }
     }
     pub fn plain_exefs(&self) -> PathBuf {
@@ -106,31 +105,10 @@ impl Paths {
     pub fn mods(&self) -> PathBuf {
         self.in_game(&["mods"])
     }
-    pub fn libs(&self) -> PathBuf {
-        self.repo.join("work").join("build").join("fefw")
-    }
     pub fn exe(&self) -> PathBuf {
         match &self.package {
             Some(_) => self.in_game(&["xc2_boot.exe"]),
             None => exe_path(&self.repo),
-        }
-    }
-    pub fn harness(&self) -> PathBuf {
-        match &self.package {
-            Some(t) => t.join("spirv_harness").join(if cfg!(windows) { "spirv_harness.exe" } else { "spirv_harness" }),
-            None => self.repo.join("tools").join("shaders").join("build").join("bin").join("Release").join("net10.0").join("spirv_harness.dll"),
-        }
-    }
-    pub fn extractor(&self) -> PathBuf {
-        match &self.package {
-            Some(t) => t.join("shaders").join("extract_corpus.py"),
-            None => self.repo.join("tools").join("shaders").join("ampere").join("extract_corpus.py"),
-        }
-    }
-    pub fn corpus(&self) -> PathBuf {
-        match &self.package {
-            Some(_) => self.in_game(&["shader_cache", "corpus"]),
-            None => self.repo.join("work").join("shaders").join("corpus"),
         }
     }
     pub fn spirv(&self) -> PathBuf {
@@ -145,45 +123,12 @@ impl Paths {
             None => self.repo.join("work").join("bc7_cache"),
         }
     }
-    fn shader_stamp(&self) -> PathBuf {
-        match &self.package {
-            Some(_) => self.in_game(&["shader_cache", "setup.json"]),
-            None => self.repo.join("work").join("shaders").join("setup.json"),
-        }
-    }
     pub fn log(&self) -> PathBuf {
         match &self.package {
-            Some(_) => self.in_game(&["setup.log"]),
+            Some(_) => self.in_game(&["setup", "setup.log"]),
             None => self.repo.join("work").join("setup.log"),
         }
     }
-}
-
-/// The last `fefw_build.py --check`: (done.json mtime and size, fefw.exe mtime) -> current. The tools do not change while the
-/// launcher runs and a finished build rewrites done.json, so one Python run per finished build is enough.
-type CheckKey = (Option<std::time::SystemTime>, u64, Option<std::time::SystemTime>);
-static BUILD_CHECK: Mutex<Option<(CheckKey, bool)>> = Mutex::new(None);
-
-fn package_build_ok(p: &Paths) -> bool {
-    let Some(tools) = &p.package else { return false };
-    let done = p.in_game(&["build", "done.json"]);
-    let (Ok(dm), true) = (fs::metadata(&done), p.exe().is_file()) else { return false };
-    let key: CheckKey = (dm.modified().ok(), dm.len(), mtime(&p.exe()));
-    if let Some((k, b)) = BUILD_CHECK.lock().unwrap().as_ref() {
-        if *k == key {
-            return *b;
-        }
-    }
-    let mut cmd = Command::new(p.python());
-    cmd.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--check").arg("--game").arg(&p.game_dir);
-    // the build for this processor (cpu.rs): a fefw.exe built for the other one is not current, so Set up rebuilds it
-    if let Some(v) = crate::cpu::build_variant() {
-        cmd.args(["--cpu", v]);
-    }
-    quiet(&mut cmd);
-    let ok = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
-    *BUILD_CHECK.lock().unwrap() = Some((key, ok));
-    ok
 }
 
 /// The release package's Python: tools/python/python.exe (the embeddable package) on Windows. On Linux tools/python/bin/python3
@@ -201,10 +146,8 @@ pub(crate) fn package_python(tools: &Path) -> PathBuf {
 }
 
 pub fn exe_path(repo: &Path) -> PathBuf {
-    repo.join("xc2").join("build").join("boot-301").join("xc2_boot.exe")
+    repo.join("xc2").join("build").join("301").join("boot").join("xc2_boot.exe")
 }
-
-pub const MODULES: [&str; 6] = ["main", "sdk", "subsdk0", "subsdk1", "subsdk2", "rtld"];
 
 #[derive(Serialize, Clone, Default)]
 pub struct StepState {
@@ -235,68 +178,6 @@ pub struct Shared {
 }
 
 const LOG_LINES: usize = 600;
-
-fn mtime(p: &Path) -> Option<std::time::SystemTime> {
-    fs::metadata(p).ok().and_then(|m| m.modified().ok())
-}
-
-/// NSO flags (0x0C) of a file, None when it is not a readable NSO.
-fn nso_flags(p: &Path) -> Option<u32> {
-    let mut h = [0u8; 16];
-    fs::File::open(p).ok()?.read_exact(&mut h).ok()?;
-    (&h[..4] == b"NSO0").then(|| u32::from_le_bytes([h[12], h[13], h[14], h[15]]))
-}
-
-fn python_ok(p: &Paths) -> bool {
-    if !p.python().is_file() {
-        return false;
-    }
-    let mut cmd = Command::new(p.python());
-    cmd.args(["-I", "-c", "import zbic, lz4, capstone, unicorn, elftools, zstandard"]);
-    quiet(&mut cmd);
-    cmd.stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
-}
-
-fn exefs_ok(p: &Paths) -> bool {
-    let dir = p.plain_exefs();
-    let stamp = fs::read_to_string(dir.join("source.txt")).unwrap_or_default();
-    MODULES.iter().all(|m| dir.join(m).is_file())
-        && nso_flags(&dir.join("main")).map_or(false, |f| f & 0x87 == 0)
-        && stamp.lines().next().map(|l| l.trim()) == Some(crate::dump::fwd(&p.exefs).as_str())
-}
-
-fn libs_ok(p: &Paths) -> bool {
-    let main = mtime(&p.plain_exefs().join("main"));
-    MODULES.iter().all(|m| {
-        let lib = p.libs().join(format!("fefw_{m}.lib"));
-        lib.is_file() && mtime(&lib) >= main
-    })
-}
-
-fn exe_ok(p: &Paths) -> bool {
-    let exe = mtime(&p.exe());
-    if p.package.is_some() {
-        // A package has no per-module libraries to compare against: the engine's own record is the source of truth,
-        // and the file being there is what the Play button needs.
-        return exe.is_some();
-    }
-    exe.is_some() && MODULES.iter().all(|m| mtime(&p.libs().join(format!("fefw_{m}.lib"))) <= exe)
-}
-
-fn textures_ok(p: &Paths) -> bool {
-    p.repo.join("tools").join("textures").join("third_party").join("astc-encoder").join("Source").join("astcenc.h").is_file()
-}
-
-const SHADER_TRANSLATOR_VERSION: u32 = 3; // 3: real derivatives for the NVN2 shuffle pattern (#29 eyes); 2: portable 32-lane warps (game-build/release/fefw_build.py has the same number)
-
-fn shaders_ok(p: &Paths) -> bool {
-    let stamp = fs::read_to_string(p.shader_stamp()).unwrap_or_default();
-    let v: serde_json::Value = serde_json::from_str(&stamp).unwrap_or_default();
-    p.spirv().join("results.tsv").is_file()
-        && v["complete"].as_bool() == Some(true)
-        && v["translator_version"].as_u64() == Some(SHADER_TRANSLATOR_VERSION as u64)
-        && v["romfs"].as_str() == Some(crate::dump::fwd(&p.romfs).as_str())
-}
 
 /// The engine's own record of the run: <run folder>/setup/status.json.
 fn engine_status(p: &Paths) -> (std::collections::HashMap<String, String>, String, String) {
@@ -468,7 +349,7 @@ pub fn steps(p: &Paths, running: Option<&str>) -> Vec<StepState> {
 pub fn steps_with_gate(p: &Paths, running: Option<&str>, gate: &ManifestGate) -> Vec<StepState> {
     let (states, _, current) = engine_status(p);
     // A package runs five steps, a checkout seven: showing the checkout's list in a package leaves "Fetch the build
-    // sources" and "Build the runtime"永远 to do, which is what made a finished setup look unfinished.
+    // sources" and "Build the runtime" forever to do, which is what made a finished setup look unfinished.
     let ids: Vec<&str> = if p.package.is_some() {
         PACKAGE_STEP_IDS.to_vec()
     } else {
@@ -501,8 +382,13 @@ pub(crate) fn host_env(cmd: &mut Command) {
     if !cfg!(target_os = "linux") {
         return;
     }
+    // keep variables the caller already set on cmd (e.g. a custom runner's leading NAME=value assignments)
+    let explicit: std::collections::HashSet<std::ffi::OsString> = cmd.get_envs().map(|(k, _)| k.to_os_string()).collect();
     let vars: Vec<(String, String)> = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
     for (k, v) in appimage_fixes(&vars) {
+        if explicit.contains(std::ffi::OsStr::new(&k)) {
+            continue;
+        }
         match v {
             Some(v) => cmd.env(k, v),
             None => cmd.env_remove(k),
@@ -512,17 +398,26 @@ pub(crate) fn host_env(cmd: &mut Command) {
 
 /// What host_env changes in `vars` (an environment with an AppImage's APPDIR in it): (name, new value), None removes it.
 pub(crate) fn appimage_fixes(vars: &[(String, String)]) -> Vec<(String, Option<String>)> {
-    // only an AppImage's AppRun: on Windows (';' lists) or with an APPDIR some other program set, nothing is touched
-    if !cfg!(target_os = "linux") || !vars.iter().any(|(k, v)| k == "APPIMAGE" && !v.is_empty()) {
+    // only an AppImage's AppRun (mounted via $APPIMAGE, or unpacked with <APPDIR>/AppRun): on Windows (';' lists) or with an
+    // unrelated APPDIR, nothing is touched
+    if !cfg!(target_os = "linux") {
         return vec![];
     }
     let Some(appdir) = vars.iter().find(|(k, _)| k == "APPDIR").map(|(_, d)| d.trim_end_matches('/').to_string()).filter(|d| d.len() > 1) else {
         return vec![];
     };
+    let has_appimage = vars.iter().any(|(k, v)| k == "APPIMAGE" && !v.is_empty());
+    let unpacked_apprun = Path::new(&appdir).join("AppRun").is_file();
+    if !has_appimage && !unpacked_apprun {
+        return vec![];
+    }
     let mut out = vec![];
     for (k, v) in vars {
         if matches!(k.as_str(), "APPDIR" | "APPIMAGE" | "ARGV0" | "OWD" | "PYTHONHOME" | "PYTHONPATH" | "PYTHONDONTWRITEBYTECODE" | "PERLLIB") {
             out.push((k.clone(), None));
+        } else if k.starts_with("RECOMPLAUNCHER") || matches!(k.as_str(), "TMPDIR" | "TEMP" | "TMP" | "PWD") {
+            // an unpacked AppImage puts AppRun in the install folder, so RecompLauncher's own paths live under APPDIR too
+            continue;
         } else if v.contains(&appdir) {
             let kept: Vec<&str> = v.split(':').filter(|p| !p.is_empty() && !p.contains(&appdir)).collect();
             out.push((k.clone(), (!kept.is_empty()).then(|| kept.join(":"))));
@@ -593,6 +488,7 @@ pub struct Runner<'a> {
     pub emit_log: &'a (dyn Fn(Vec<String>) + Sync),
     pub log_file: Mutex<Option<fs::File>>,
     pub log_path: PathBuf,
+    pub runner: String,
 }
 
 impl Runner<'_> {
@@ -633,6 +529,9 @@ impl Runner<'_> {
         self.log(vec![format!("> {}", describe(&cmd))]);
         cmd.current_dir(cwd);
         cmd.env("PYTHONUNBUFFERED", "1").env("NINJA_STATUS", "[%f/%t] ");
+        if !self.runner.is_empty() {
+            cmd.env("XC2_RUNNER", &self.runner);
+        }
         quiet(&mut cmd);
         let mut child = cmd
             .stdin(Stdio::null())
@@ -815,7 +714,7 @@ fn describe(cmd: &Command) -> String {
     out
 }
 
-/// The interpreter the setup engine runs: XC2_PYTHON, else python.exe on PATH.
+/// The interpreter the setup engine runs: XC2_PYTHON, else python.exe on PATH on Windows or python3/python on Linux.
 fn python_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("XC2_PYTHON") {
         let p = PathBuf::from(p);
@@ -823,7 +722,8 @@ fn python_path() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    find_tool(&["python.exe"], &[])
+    let names: &[&str] = if cfg!(windows) { &["python.exe"] } else { &["python3", "python"] };
+    find_tool(names, &[])
 }
 
 fn local_appdata(rel: &str) -> PathBuf {
@@ -859,7 +759,7 @@ pub fn check_tools(package: bool) -> Vec<Tool> {
         ("CMake", find_tool(&["cmake.exe"], &[pf(r"CMake\bin\cmake.exe")]), "CMake 3.25 or newer (winget install Kitware.CMake)."),
         ("Ninja", find_tool(&["ninja.exe"], &[local_appdata(r"Microsoft\WinGet\Links\ninja.exe")]), "winget install Ninja-build.Ninja"),
         ("uv (Python)", find_tool(&["uv.exe"], &[local_appdata(r"Microsoft\WinGet\Links\uv.exe")]), "winget install astral-sh.uv"),
-        ("Python 3.12 (zstandard)", python_path(), "Python 3.12 with zstandard (pip install zstandard), or set XC2_PYTHON to it. The Store alias on PATH is not one."),
+        ("Python 3.12 (zstandard)", python_path(), "Python 3.12+ with zstandard (pip install zstandard), or set XC2_PYTHON to it. The Store alias on PATH is not one."),
         (".NET SDK", find_tool(&["dotnet.exe"], &[pf(r"dotnet\dotnet.exe")]), ".NET 10 SDK (winget install Microsoft.DotNet.SDK.10)."),
         ("Git", find_tool(&["git.exe"], &[pf(r"Git\cmd\git.exe")]), "winget install Git.Git (fetches the shader translator's sources)."),
     ];
@@ -881,141 +781,6 @@ pub fn check_tools(package: bool) -> Vec<Tool> {
         );
     }
     out
-}
-
-/// The Ryujinx source tree the shader translator is built from (MIT). `RYUBING_DIR`, else `<repo>/work/refs/ryubing`, cloned on
-/// first use from the project's public repository.
-const RYUBING_GIT: &str = "https://git.ryujinx.app/ryubing/ryujinx.git";
-/// The revision tools/shaders' patches were made against (tools/shaders/scripts/setup_ryujinx.ps1).
-const RYUBING_COMMIT: &str = "a82350bb774f70fcbd41c9987bf67a3775409963";
-
-fn run_package_steps(r: &Runner, p: &Paths, tools: &Path, jobs: usize) -> Result<bool, String> {
-    let game = &p.game_dir;
-    fs::create_dir_all(game).map_err(|e| format!("cannot create {}: {}", game.display(), e))?;
-    if !p.python().is_file() {
-        return Err(format!("The bundled Python is missing ({}). Extract the release zip again so tools/ is complete.", crate::dump::fwd(&p.python())));
-    }
-    if !package_build_ok(p) {
-        let mut c = Command::new(p.python());
-        c.arg("-I").arg(tools.join("build").join("fefw_build.py")).arg("--exefs").arg(&p.exefs).arg("--game").arg(game);
-        c.args(["--jobs", &jobs.to_string()]);
-        let variant = crate::cpu::build_variant();
-        if let Some(v) = variant {
-            c.args(["--cpu", v]);
-        }
-        let what = if variant == Some("compat") {
-            "Recompiling the game code from your dump (the compatible build for processors without FMA3)"
-        } else {
-            "Recompiling the game code from your dump"
-        };
-        if !r.run("build", what, c, game)? {
-            return Ok(false);
-        }
-        *BUILD_CHECK.lock().unwrap() = None;
-    }
-    shader_steps(r, p, jobs, game)?;
-    if r.shared.cancel.load(Ordering::SeqCst) {
-        return Ok(false);
-    }
-    r.progress("ini", 0, 0, "Writing fefw.ini");
-    crate::settings::ensure_play_paths(&p.game_dir, p)?;
-    Ok(true)
-}
-
-/// Size and modification time of a file ("" when missing): enough to tell that it was replaced.
-fn file_stamp(path: &Path) -> String {
-    fs::metadata(path)
-        .map(|m| {
-            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
-            format!("{}:{}", m.len(), t)
-        })
-        .unwrap_or_default()
-}
-
-/// What the shader corpus was extracted from; a corpus whose marker differs is extracted again.
-fn corpus_marker(p: &Paths) -> serde_json::Value {
-    serde_json::json!({
-        "translator_version": SHADER_TRANSLATOR_VERSION,
-        "romfs": crate::dump::fwd(&p.romfs),
-        "exefs": crate::dump::fwd(&p.plain_exefs()),
-        "main": file_stamp(&p.plain_exefs().join("main")),
-        "extractor": file_stamp(&p.extractor()),
-    })
-}
-
-/// Blocks the harness set aside because they crashed the translator (status "crash" in results.tsv).
-fn crashed_shaders(p: &Paths) -> usize {
-    fs::read_to_string(p.spirv().join("results.tsv"))
-        .unwrap_or_default()
-        .lines()
-        .skip(1)
-        .filter(|l| l.split('\t').nth(4) == Some("crash"))
-        .count()
-}
-
-/// Finds the shaders in the romfs and main and translates them to SPIR-V (both modes).
-fn shader_steps(r: &Runner, p: &Paths, jobs: usize, cwd: &Path) -> Result<bool, String> {
-    if shaders_ok(p) {
-        return Ok(true);
-    }
-    if !p.harness().is_file() {
-        return Err(format!("The shader translator is missing ({}).", crate::dump::fwd(&p.harness())));
-    }
-    let _ = fs::remove_file(p.shader_stamp());
-    // The corpus is deleted once the shaders are translated, so one that is still there is from a Set up that stopped in
-    // the translation. Its marker (written only after the extractor finished) says which dump and extractor made it.
-    let marker = p.corpus().join("setup-corpus.json");
-    let want = corpus_marker(p);
-    let have: serde_json::Value = serde_json::from_str(&fs::read_to_string(&marker).unwrap_or_default()).unwrap_or_default();
-    if have == want && p.corpus().join("unique.tsv").is_file() {
-        r.log(vec![format!("Reusing the shaders found earlier in {}", crate::dump::fwd(&p.corpus()))]);
-    } else {
-        let _ = fs::remove_file(&marker);
-        let mut c = Command::new(p.python());
-        c.arg("-I").arg(p.extractor()).arg("--romfs").arg(&p.romfs).arg("--main").arg(p.plain_exefs().join("main"));
-        c.arg("--exefs").arg(p.plain_exefs()).arg("--out").arg(p.corpus()).args(["--jobs", &jobs.min(8).to_string(), "--progress"]);
-        if !r.run("shaders", "Finding the shaders in your romfs", c, cwd)? {
-            return Ok(false);
-        }
-        fs::write(&marker, want.to_string()).map_err(|e| e.to_string())?;
-    }
-    let harness = |jobs: usize| {
-        let mut c = if p.package.is_some() {
-            Command::new(p.harness())
-        } else {
-            let mut c = Command::new("dotnet");
-            c.arg(p.harness());
-            c
-        };
-        c.arg("--batch").arg(p.corpus()).arg("--out").arg(p.spirv()).args(["--jobs", &jobs.to_string()]);
-        // SPIR-V validation needs spirv-val from the Vulkan SDK, which players do not have (the release package never validates)
-        if p.package.is_some() || (std::env::var_os("VULKAN_SDK").is_none() && which("spirv-val.exe").is_none()) {
-            c.arg("--no-val");
-        }
-        c
-    };
-    // The harness survives translator crashes itself (it runs the translation in a child process and sets a crashing
-    // shader aside, GitHub issue #46). If it still fails, once more with one job: it resumes from its journal.tsv.
-    match r.run("shaders", "Translating the shaders to SPIR-V", harness(jobs), cwd) {
-        Ok(true) => {}
-        Ok(false) => return Ok(false),
-        Err(e) => {
-            r.log(vec![format!("The shader translation failed ({}); trying again with one job, from where it stopped.", e.lines().next().unwrap_or(""))]);
-            if !r.run("shaders", "Translating the shaders to SPIR-V (again, one at a time)", harness(1), cwd)? {
-                return Ok(false);
-            }
-        }
-    }
-    let crashed = crashed_shaders(p);
-    if crashed > 0 {
-        r.log(vec![format!("{crashed} shaders crashed the translator and were left out; the game draws without them (status \"crash\" in {}).",
-                           crate::dump::fwd(&p.spirv().join("results.tsv")))]);
-    }
-    let stamp = serde_json::json!({ "complete": true, "translator_version": SHADER_TRANSLATOR_VERSION, "romfs": crate::dump::fwd(&p.romfs), "crashed": crashed });
-    fs::write(p.shader_stamp(), stamp.to_string()).map_err(|e| e.to_string())?;
-    // the corpus is only the extractor's output for the translator: several GB the game never reads
-    let _ = fs::remove_dir_all(p.corpus());
-    Ok(true)
 }
 
 /// `repo` is the payload root: <install>/app in a migrated package, the install root in one from before #92 phase 2, the
@@ -1045,7 +810,7 @@ fn run_steps(r: &Runner, p: &Paths, _jobs: usize) -> Result<bool, String> {
         return Err(format!("the setup engine was not found at {}", engine.display()));
     }
     if python_path().is_none() && !p.python().is_file() {
-        return Err("Python was not found. Install Python 3.12 with zstandard, or set XC2_PYTHON to its python.exe.".into());
+        return Err("Python was not found. Install Python 3.12+ with zstandard, or set XC2_PYTHON to its interpreter.".into());
     }
     let mut c = Command::new(p.python());
     c.arg("-u")
@@ -1076,100 +841,12 @@ fn run_steps(r: &Runner, p: &Paths, _jobs: usize) -> Result<bool, String> {
     Ok(complete(p))
 }
 
-#[allow(dead_code)]
-fn run_steps_legacy(r: &Runner, p: &Paths, jobs: usize) -> Result<bool, String> {
-    if let Some(tools) = &p.package {
-        return run_package_steps(r, p, tools, jobs);
-    }
-    let repo = &p.repo;
-    let py = p.python();
-    if !python_ok(p) {
-        let uv = find_tool(&["uv.exe"], &[local_appdata(r"Microsoft\WinGet\Links\uv.exe")]).ok_or("uv was not found. Install it (winget install astral-sh.uv) and press Set up again.")?;
-        if !py.is_file() {
-            let mut c = Command::new(&uv);
-            c.args(["venv", "tools/.venv", "--python", "3.13"]);
-            if !r.run("python", "Creating the Python environment (tools/.venv)", c, repo)? {
-                return Ok(false);
-            }
-        }
-        let mut c = Command::new(&uv);
-        c.args(["pip", "install", "--python", "tools/.venv", "-r", "recomp/requirements.txt"]);
-        if !r.run("python", "Installing the Python packages", c, repo)? {
-            return Ok(false);
-        }
-    }
-    if !exefs_ok(p) {
-        let mut c = Command::new(&py);
-        c.arg("-I").arg("tools/nso/prepare_exefs.py").arg("--exefs").arg(&p.exefs).arg("--out").arg(p.plain_exefs());
-        if !r.run("exefs", "Reading the game code from your dump", c, repo)? {
-            return Ok(false);
-        }
-    }
-    if !libs_ok(p) {
-        let mut c = Command::new("cmd.exe");
-        c.args(["/d", "/c", "recomp\\scripts\\build_game.cmd", "fefw"]).env("NX_JOBS", jobs.to_string());
-        if !r.run("lift", "Recompiling the game code (an hour or more the first time)", c, repo)? {
-            return Ok(false);
-        }
-    }
-    if !textures_ok(p) {
-        let mut c = Command::new(powershell());
-        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools/textures/scripts/fetch_third_party.ps1"]);
-        if !r.run("textures", "Fetching the texture transcoder sources (astc-encoder, bc7enc)", c, repo)? {
-            return Ok(false);
-        }
-    }
-    if !exe_ok(p) {
-        let mut c = Command::new(powershell());
-        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "game-build\\scripts\\build_fefw.ps1", "-Jobs", &jobs.to_string()]);
-        if !r.run("exe", "Building fefw.exe", c, repo)? {
-            return Ok(false);
-        }
-    }
-    if !p.harness().is_file() || !shaders_ok(p) {
-        let staged = repo.join("tools").join("shaders").join("third_party").join("ryubing");
-        if !staged.is_dir() {
-            let src = std::env::var("RYUBING_DIR").map(PathBuf::from).unwrap_or_else(|_| repo.join("work").join("refs").join("ryubing"));
-            if !src.is_dir() {
-                let git = find_tool(&["git.exe"], &[]).ok_or("Git was not found; it is needed once to fetch the shader translator's sources.")?;
-                let mut c = Command::new(&git);
-                c.args(["clone", "--filter=blob:none", "--no-checkout", RYUBING_GIT]).arg(&src);
-                if !r.run("harness", "Fetching the Ryujinx shader translator sources (MIT)", c, repo)? {
-                    return Ok(false);
-                }
-                let mut c = Command::new(&git);
-                c.arg("-C").arg(&src).args(["checkout", RYUBING_COMMIT]);
-                if !r.run("harness", "Checking out the translator's tested revision", c, repo)? {
-                    return Ok(false);
-                }
-            }
-            let mut c = Command::new(powershell());
-            c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "tools\\shaders\\scripts\\setup_ryujinx.ps1", "-Ryubing"]).arg(&src);
-            if !r.run("harness", "Staging the translator sources", c, repo)? {
-                return Ok(false);
-            }
-        }
-        let mut c = Command::new("dotnet");
-        c.args(["build", "tools\\shaders\\harness\\SpirvHarness.csproj", "-c", "Release"]);
-        if !r.run("harness", "Building the shader translator", c, repo)? {
-            return Ok(false);
-        }
-    }
-    if !shader_steps(r, p, jobs, repo)? {
-        return Ok(false);
-    }
-    r.progress("ini", 0, 0, "Writing fefw.ini");
-    crate::settings::ensure_play_paths(&p.game_dir, p)?;
-    r.log(vec![format!("fefw.ini is in {}", crate::dump::fwd(&p.game_dir))]);
-    Ok(true)
-}
-
 /// Runs the whole setup on this thread. Returns the final progress (done, cancelled or error).
-pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, emit: &(dyn Fn(Progress) + Sync), emit_log: &(dyn Fn(Vec<String>) + Sync)) -> Progress {
+pub fn run(shared: &Arc<Shared>, p: &Paths, jobs: usize, runner: &str, emit: &(dyn Fn(Progress) + Sync), emit_log: &(dyn Fn(Vec<String>) + Sync)) -> Progress {
     // work/ is a player folder in the install root: in a package p.repo is <install>/app, and this used to create app/work
     let _ = fs::create_dir_all(p.game_dir.join("work"));
     let file = fs::OpenOptions::new().create(true).append(true).open(p.log()).ok();
-    let r = Runner { shared, emit, emit_log, log_file: Mutex::new(file), log_path: p.log() };
+    let r = Runner { shared, emit, emit_log, log_file: Mutex::new(file), log_path: p.log(), runner: runner.to_string() };
     r.log(vec![format!("--- setup: dump exefs {}, romfs {}", crate::dump::fwd(&p.exefs), crate::dump::fwd(&p.romfs))]);
     let end = match run_steps(&r, p, jobs) {
         Ok(true) => Progress { state: "done".into(), message: "Setup finished. Press Play.".into(), ..Default::default() },

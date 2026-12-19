@@ -4,7 +4,7 @@ import { fileDetail } from '../rusttext.js';
 
 /*
  * Settings schema. Every key is described in runtime/docs/CONFIG.md.
- *   file: "game" (fefw.ini), "controls" (controls.ini, written by the game on its first start) or "config" (the launcher's own options)
+ *   file: "game" (nxrt.ini), "controls" (controls.ini, written by the game on its first start) or "config" (the launcher's own options)
  * Types: select, toggle, size, autonum, range, path, text, number, language. A toggle with `on` / `off` writes those words
  * instead of 1 / 0 (`off`, 0, false or no read as off, anything else as on).
  * Text is a key into src/locales: `label` and `hint` are always translated, and an option name that contains a dot is a key
@@ -387,11 +387,11 @@ export async function render(el, ctx) {
       return;
     }
     cfg.lang = code;
-    // Keep the in-game F1 menu in step: it reads [gfx] ui_language from fefw.ini.
+    // Keep the in-game F1 menu in step: it reads [gfx] ui_language from nxrt.ini.
     // zh maps to the zh pack; any other launcher language falls back to English there.
     try {
       await api('write_settings', { edits: [{ file: 'game', section: 'gfx', key: 'ui_language', value: code === 'zh' ? 'zh' : 'auto' }] });
-    } catch (e) { /* fefw.ini may not exist yet; the menu keeps its current language */ }
+    } catch (e) { /* nxrt.ini may not exist yet; the menu keeps its current language */ }
     await setLang(code, () => {
       for (const id of Object.keys(keep)) model[id] = keep[id];
       // The switch was saved above, so it is not a pending edit: the picker shows the new language and the

@@ -22,6 +22,7 @@ class Reports(unittest.TestCase):
         self.enterContext(patch.object(report, "ROOT", tmp.name))
         self.enterContext(patch.dict(os.environ))
         os.environ.pop("XC2_REPORT_INPUTS", None)
+        os.environ["XC2_RUNNER"] = "true"
         self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         (self.root / "xc2_boot.exe").touch()
         self.reports = self.root / "work/reports"
@@ -31,12 +32,17 @@ class Reports(unittest.TestCase):
         (self.root / "launch.env").write_text("NXRT_XC2_FPS=60\nNXRT_LOG=stale")
         self.calls = []
 
+    @staticmethod
+    def host_path(value):
+        s = str(value)
+        return Path(s[2:]) if s.startswith("Z:") else Path(s)
+
     def intercept(self, argv, cwd, env):
         self.assertEqual(cwd, str(self.root))
         self.assertEqual(argv[argv.index("--log")+1], env["NXRT_LOG"])
         self.assertEqual(argv[argv.index("--link")+1], "host")
-        Path(env["NXRT_LOG"]).write_text("fresh")
-        self.calls.append((Path(argv[argv.index("--exefs")+1]), env))
+        self.host_path(env["NXRT_LOG"]).write_text("fresh")
+        self.calls.append((self.host_path(argv[argv.index("--exefs")+1]), env))
         return Mock(poll=lambda: 0)
 
     def collect(self, *args):
@@ -63,6 +69,9 @@ class Reports(unittest.TestCase):
             self.assertEqual(exefs, patched)
             self.assertEqual(env["NXRT_SYSTEM_LANGUAGE"], "ja")
             self.assertEqual((env["NXRT_XC2_FPS"], env["NXRT_NVN_PRESENT_INTERVAL_HZ"]), (str(rate), str(hz)))
+            if not report.IS_WIN:
+                self.assertTrue(env["NXRT_LOG"].startswith("Z:"))
+                self.assertIn(str(self.root), env.get("STEAM_COMPAT_MOUNTS", ""))
         self.assertEqual(len({env["NXRT_NVN_FRAME_CSV"] for _, env in self.calls}), len(self.calls))
 
     def test_launcher(self):
@@ -70,7 +79,7 @@ class Reports(unittest.TestCase):
         original = self.intercept
 
         def with_csv(argv, cwd, env):
-            Path(env["NXRT_NVN_FRAME_CSV"]).write_bytes(b"current\n")
+            self.host_path(env["NXRT_NVN_FRAME_CSV"]).write_bytes(b"current\n")
             return original(argv, cwd, env)
 
         self.intercept = with_csv
@@ -100,3 +109,26 @@ class Reports(unittest.TestCase):
         self.assertFalse(self.calls)
         with self.assertRaises(SystemExit):
             self.collect("--from-log", str(self.root / "missing.log"))
+
+    def test_linux_paths_and_runner_words(self):
+        if report.IS_WIN:
+            self.skipTest("Linux path rules")
+        self.assertEqual(report.to_game_path("/games/xc2"), "Z:/games/xc2")
+        self.assertEqual(report.to_game_path("Z:/already"), "Z:/already")
+        self.assertEqual(report.to_game_path("__safe_mode_no_mods__"), "__safe_mode_no_mods__")
+        self.assertEqual(report.to_game_path("relative/path"), "relative/path")
+        self.assertEqual(report._split_runner(["A=1", "B=/x", "/usr/bin/wine", "run"]),
+                         ({"A": "1", "B": "/x"}, ["/usr/bin/wine", "run"]))
+        self.assertEqual(report.resolve_runner("/usr/bin/wine"), ["/usr/bin/wine"])
+        self.assertEqual(report.resolve_runner("/usr/bin/true"), ["/usr/bin/true"])
+        self.assertTrue(report._is_umu(["env", "A=1", "/usr/bin/umu-run"]))
+        self.assertTrue(report._is_umu(["env", "-u", "WINEPREFIX", "-i", "umu-run"]))
+        self.assertFalse(report._is_umu(["wine"]))
+
+        for key in ("RECOMPLAUNCHER_DATA", "WINEPREFIX", "XDG_DATA_HOME"):
+            os.environ.pop(key, None)
+        with patch.object(report, "_steam_proton_words", return_value=None), \
+                patch.object(report.shutil, "which", side_effect=lambda n: "/u/umu-run" if n == "umu-run" else "/u/wine"):
+            self.assertEqual(report.resolve_runner("auto"), ["/u/umu-run"])
+            with patch.dict(os.environ, {"RECOMPLAUNCHER_DATA": "/g/recompdata"}):
+                self.assertEqual(report.resolve_runner("auto"), ["WINEPREFIX=/g/recompdata/wine", "/u/umu-run"])

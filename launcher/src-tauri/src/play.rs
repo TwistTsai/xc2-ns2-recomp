@@ -10,7 +10,25 @@ use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// Files the launcher may open for the player, by name, inside the run folder (the runtime writes the reports next to the log).
-pub const REPORT_FILES: [&str; 4] = ["fefw_crash.txt", "fefw_freeze.txt", "fefw_fatal.txt", "fefw.log"];
+pub const REPORT_FILES: [&str; 5] = [
+    "xc2_boot_crash.txt",
+    "xc2_boot_freeze.txt",
+    "xc2_boot_fatal.txt",
+    "xc2_boot_devicelost.txt",
+    "nxrt.log",
+];
+
+/// Environment values the Windows runtime reads as paths. The player-side code keeps host paths for opening logs and
+/// reports; the game process gets them in its own view (`Z:/...` under Wine/Proton on Linux).
+pub const GAME_PATH_ENV: [&str; 26] = [
+    "NXRT_FS_EXEFS", "NXRT_FS_MODS", "NXRT_FS_ROMFS", "NXRT_FS_SAVE_DIR", "NXRT_INI",
+    "NXRT_LAUNCHER_DIR", "NXRT_LOG", "NXRT_NVN_FRAME_CSV", "NXRT_NVN_BC7_CACHE",
+    "NXRT_NVN_SHADER_CACHE", "NXRT_NVN_DUMP_MISSING", "NXRT_NVN_HOT_STATE_FILE",
+    "NXRT_NVN_SKIP_FS_FILE", "NXRT_NVN_SHOT_DIR", "NXRT_NVN_DUMP_INT_OUT",
+    "NXRT_DLSS_HOT_FILE", "NXRT_GFX_SCREENSHOT", "NXRT_ALBUM_DIR", "NXRT_FATAL_REPORT_PATH",
+    "NXRT_PL_FONT_DIR", "NXRT_PROMPTS_DIR", "NXRT_AUDIO_WAV_DUMP", "NXRT_TEX_OVERRIDE_DIR",
+    "NXRT_FILM_DUMP", "NXRT_FS_TRACE_STACK_FILE", "NXRT_AOC_DIR",
+];
 
 #[derive(Serialize, Clone, Default)]
 pub struct ReportFile {
@@ -70,12 +88,39 @@ pub fn runner(custom: &str) -> Result<Vec<String>, String> {
     }
     for r in ["umu-run", "wine"] {
         if on_path(r) {
-            return Ok(vec![r.to_string()]);
+            let prefix = wine_prefix(|k| std::env::var_os(k)).map(|p| format!("WINEPREFIX={}", p.to_string_lossy()));
+            return Ok(prefix.into_iter().chain([r.to_string()]).collect());
         }
     }
     Err("xc2_boot.exe is a Windows program: on Linux it runs through Proton or Wine. Install Steam and its Proton (Library, Tools, Proton Experimental), umu-launcher (umu-run) or \
          Wine, or set the runner in Settings."
         .into())
+}
+
+/// RecompLauncher's data folder for this game (`RECOMPLAUNCHER_DATA`, which it sets for its setup step): the Wine prefix goes
+/// there, so nothing is written outside the game's folders. None when not run by it.
+fn launcher_data(var: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    var("RECOMPLAUNCHER_DATA").map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// The prefix for Steam's Proton (STEAM_COMPAT_DATA_PATH): `<RECOMPLAUNCHER_DATA>/proton` under RecompLauncher, else
+/// ~/.local/share/xc2-ns2-recomp/proton.
+fn proton_prefix(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if let Some(d) = launcher_data(&var) {
+        return Some(d.join("proton"));
+    }
+    let xdg = var("XDG_DATA_HOME").map(PathBuf::from).filter(|p| p.is_absolute());
+    let data = xdg.or_else(|| var("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+    Some(data.join("xc2-ns2-recomp/proton"))
+}
+
+/// The WINEPREFIX for umu-run and wine: `<RECOMPLAUNCHER_DATA>/wine` under RecompLauncher (unless WINEPREFIX is set), else None
+/// (their own default prefix, as before).
+fn wine_prefix(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    if var("WINEPREFIX").is_some_and(|p| !p.is_empty()) {
+        return None;
+    }
+    launcher_data(&var).map(|d| d.join("wine"))
 }
 
 /// The values of `"key" "value"` lines in a Valve KeyValues file (libraryfolders.vdf, toolmanifest.vdf, appmanifest_*.acf).
@@ -132,16 +177,12 @@ fn pick_proton(libs: &[PathBuf]) -> Option<PathBuf> {
 }
 
 /// Steam's Proton as runner words: the Steam Linux Runtime's entry point around it when its toolmanifest.vdf asks for one (as Steam
-/// starts a game), and STEAM_COMPAT_* set. The prefix is ~/.local/share/fefw-recomp/proton.
+/// starts a game), and STEAM_COMPAT_* set. The prefix is ~/.local/share/xc2-ns2-recomp/proton.
 fn steam_proton() -> Option<Vec<String>> {
     let (root, libs) = steam_libraries()?;
     let pdir = pick_proton(&libs)?;
     let s = |p: &Path| p.to_string_lossy().into_owned();
-    let data = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?
-        .join("fefw-recomp/proton");
+    let data = proton_prefix(|k| std::env::var_os(k))?;
     std::fs::create_dir_all(&data).ok()?;
     let mut w = vec![format!("STEAM_COMPAT_DATA_PATH={}", s(&data)), format!("STEAM_COMPAT_CLIENT_INSTALL_PATH={}", s(&root))];
     let manifest = std::fs::read_to_string(pdir.join("toolmanifest.vdf")).unwrap_or_default();
@@ -221,6 +262,41 @@ fn on_path(name: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
+/// Builds the Command that starts `exe` in `game_dir` through `runner` (the words from `runner()`), with the environment a Linux
+/// runner needs: AppImage cleanup (`host_env`), leading `NAME=value` assignments from `runner`, `extra_env`, `STEAM_COMPAT_MOUNTS`
+/// for folders outside Steam's container, and `GAMEID=0` for `umu-run`.
+pub fn exe_command(exe: &Path, game_dir: &Path, runner: &[String], extra_env: &[(String, String)]) -> Command {
+    let n = runner.iter().take_while(|w| w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && !k.contains('/'))).count();
+    let (assign, words) = runner.split_at(n);
+    let mut cmd = match words.split_first() {
+        None => Command::new(exe),
+        Some((prog, args)) => {
+            let mut c = Command::new(prog);
+            c.args(args).arg(exe);
+            c
+        }
+    };
+    crate::setup::host_env(&mut cmd);
+    cmd.envs(assign.iter().filter_map(|w| w.split_once('=')));
+    cmd.envs(extra_env.iter().map(|(k, v)| (k, v)));
+    if !cfg!(windows) && std::env::var_os("STEAM_COMPAT_MOUNTS").is_none() && !assign.iter().any(|w| w.starts_with("STEAM_COMPAT_MOUNTS=")) {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let mut dirs = ini_dirs(game_dir);
+        if let Some(d) = exe.parent() {
+            dirs.push(d.to_path_buf());
+        }
+        dirs.extend(extra_env.iter().filter(|(k, _)| k == "LSFGVK_DLL_PATH").filter_map(|(_, v)| Path::new(v).parent().map(Path::to_path_buf)));
+        if let Some(m) = container_mounts(&dirs, home.as_deref()) {
+            cmd.env("STEAM_COMPAT_MOUNTS", m);
+        }
+    }
+    if is_umu(runner) && std::env::var_os("GAMEID").is_none() && !assign.iter().any(|w| w.starts_with("GAMEID=")) {
+        cmd.env("GAMEID", "0");
+    }
+    cmd.current_dir(game_dir);
+    cmd
+}
+
 /// `launcher_dir`: the folder the package's upscalers/ is in (the AppImage's folder, not its mount).
 /// The switches the setup engine wrote into <install>\launch.env: one KEY=VALUE per line, '#' comments.
 fn read_launch_env(dir: &Path) -> Vec<(String, String)> {
@@ -275,7 +351,7 @@ pub fn report_inputs(dir: &Path, launcher: &Path) -> Result<String, String> {
 /// root (<install>/app): the game itself reads nothing from there - its exe, its DLLs and every file it opens stay in `dir`,
 /// the install root - but the runtime DLL it loads is synced out of `app/runtime` first. `NXRT_LAUNCHER_DIR` is set in
 /// `start()` and stays the install root, where upscalers/ and fonts/ are.
-fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
+fn package_command(app: &Path, dir: &Path, exe: &Path, runner: &[String]) -> Command {
     refresh_runtime_dll(app, dir);
     let logs = dir.join("work").join("logs");
     let _ = std::fs::create_dir_all(&logs);
@@ -289,22 +365,29 @@ fn package_command(app: &Path, dir: &Path, exe: &Path) -> Command {
         let _ = std::fs::remove_file(dir.join("shader_cache").join(pack));
     }
     let (exefs, env) = package_inputs(dir);
-    let mut c = Command::new(exe);
-    c.current_dir(dir)
-        .arg("--exefs")
-        .arg(exefs)
+    let mut c = exe_command(exe, dir, runner, &[]);
+    c.arg("--exefs")
+        .arg(crate::dump::game_path(&exefs))
         .arg("--link")
         .arg("host")
         .arg("--gfx")
         .arg("window")
         .arg("--log")
-        .arg(&log);
+        .arg(crate::dump::game_path(&log));
     // The argument alone is not enough: log.cpp resolves the path as NXRT_LOG > [log] path > --log, and an install
     // set up while the template still pinned [log] path = nxrt.log outranks it - every session then overwrote one
     // nxrt.log and work/logs stayed empty (fixed for new installs in 9d1df2b, the ini is never rewritten for old
     // ones). The environment value wins over the file, so the per-session log works on both. --log stays for a
     // runtime that only knows the argument.
-    c.envs(env).env("NXRT_LOG", &log);
+    let game_env: Vec<(String, String)> = env.into_iter().map(|(k, v)| {
+        let v = if GAME_PATH_ENV.contains(&k.as_str()) {
+            crate::dump::game_path(Path::new(&v))
+        } else {
+            v
+        };
+        (k, v)
+    }).collect();
+    c.envs(game_env).env("NXRT_LOG", crate::dump::game_path(&log));
     // The runtime writes its own log file; stderr carries what cannot reach it, and a guest nn::diag::Abort prints its
     // reason there. Discarding it turned a start-up abort into a bare "Stopped abnormally, code 4" with nothing to act
     // on (issue #106) - the same shape the setup's prefill had (issue #122).
@@ -346,7 +429,7 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
                 c.args(["/d", "/c"]).arg(script).arg(fps_flag);
                 c
             }
-            None => package_command(&payload, &dir, &exe),
+            None => package_command(&payload, &dir, &exe, &runner),
         };
         crate::setup::host_env(&mut cmd);
         if safe_mode {
@@ -365,7 +448,7 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
         if is_umu(&runner) && std::env::var_os("GAMEID").is_none() && !assign.iter().any(|w| w.starts_with("GAMEID=")) {
             cmd.env("GAMEID", "0");
         }
-        // xc2_boot.exe reads fefw.ini from its working directory: every path comes from there
+        // xc2_boot.exe reads nxrt.ini from its working directory: every path comes from there
         cmd.current_dir(&dir);
         // the upscaler DLLs ship next to the launcher (upscalers/fsr, upscalers/streamline), which need not be the run folder
         // (on Linux as xc2_boot.exe sees it under Wine: Z:/...)
@@ -405,20 +488,20 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
             fill_missing_shaders(&payload, &dir);
         }
         let files = report_files(&dir, started);
-        let crash_file = files.iter().any(|f| f.fresh && f.name != "fefw.log");
+        let crash_file = files.iter().any(|f| f.fresh && f.name != "nxrt.log");
         let crashed = crash_file || code.map_or(true, |c| c != 0);
-        // Code 4 is both the CPU check's exit and the crash handler's: only a fresh fefw_fatal.txt means the processor (#82).
-        // fefw_fatal.txt is also written for other problems found before the game starts (the game's files cannot be read, #142):
+        // Code 4 is both the CPU check's exit and the crash handler's: only a fresh xc2_boot_fatal.txt means the processor (#82).
+        // xc2_boot_fatal.txt is also written for other problems found before the game starts (the game's files cannot be read, #142):
         // those show its explanation, after its first line
         let fatal_text = files
             .iter()
-            .any(|f| f.fresh && f.name == "fefw_fatal.txt")
-            .then(|| std::fs::read_to_string(dir.join("fefw_fatal.txt")).unwrap_or_default());
-        let cpu_fatal = fatal_text.as_deref().is_some_and(|t| t.is_empty() || t.starts_with("fefw cannot start on this processor"));
+            .any(|f| f.fresh && f.name == "xc2_boot_fatal.txt")
+            .then(|| std::fs::read_to_string(dir.join("xc2_boot_fatal.txt")).unwrap_or_default());
+        let cpu_fatal = fatal_text.as_deref().is_some_and(|t| t.is_empty() || t.starts_with("xc2 cannot start on this processor"));
         let mut other_fatal = fatal_text.filter(|_| !cpu_fatal).map(|t| fatal_message(&t)).filter(|m| !m.is_empty());
         // a crash report that starts with the cause the game found beforehand (an incomplete dump, #64)
-        if other_fatal.is_none() && files.iter().any(|f| f.fresh && f.name == "fefw_crash.txt") {
-            other_fatal = likely_cause(&std::fs::read_to_string(dir.join("fefw_crash.txt")).unwrap_or_default());
+        if other_fatal.is_none() && files.iter().any(|f| f.fresh && f.name == "xc2_boot_crash.txt") {
+            other_fatal = likely_cause(&std::fs::read_to_string(dir.join("xc2_boot_crash.txt")).unwrap_or_default());
         }
         let message = match (&wait_err, code) {
             (Some(e), _) => format!("Lost track of xc2_boot.exe: {e}"),
@@ -426,8 +509,8 @@ pub fn start(app: &AppHandle, p: &crate::setup::Paths, launcher_dir: &Path, mini
             (None, Some(_)) if other_fatal.is_some() => other_fatal.unwrap_or_default(),
             (None, Some(4)) if cpu_fatal => match crate::cpu::build_variant() {
                 // xc2_boot.exe was built for another processor (the folder moved, the processor changed): Set up builds the one for this
-                Some(_) => "xc2_boot.exe stopped before the game started: it was built for a processor with features this one lacks (fefw_fatal.txt says which). Run Set up again: it builds the version of the game for this processor.".to_string(),
-                None => "xc2_boot.exe stopped before the game started: this processor lacks CMPXCHG16B, SSE4.2 or POPCNT, which the game needs (an Intel Core i3 / i5 / i7 of 2008 or an AMD FX of 2011, or newer). fefw_fatal.txt says which.".to_string(),
+                Some(_) => "xc2_boot.exe stopped before the game started: it was built for a processor with features this one lacks (xc2_boot_fatal.txt says which). Run Set up again: it builds the version of the game for this processor.".to_string(),
+                None => "xc2_boot.exe stopped before the game started: this processor lacks CMPXCHG16B, SSE4.2 or POPCNT, which the game needs (an Intel Core i3 / i5 / i7 of 2008 or an AMD FX of 2011, or newer). xc2_boot_fatal.txt says which.".to_string(),
             },
             (None, Some(c)) => format!("xc2_boot.exe exited with code {} (0x{:08X}).", c, c as u32),
             (None, None) => "xc2_boot.exe was ended by the system.".to_string(),
@@ -528,9 +611,11 @@ fn fill_missing_shaders(app: &Path, dir: &Path) {
         return;
     }
     // the tools ship in the payload root (app/tools); the cache they fill stays in the install root (dir/shader_cache)
-    let py = app.join("tools").join("python").join("python.exe");
+    let python = app.join("tools").join("python");
+    let py = if cfg!(windows) { python.join("python.exe") } else { python.join("bin").join("python3") };
     let tool = app.join("tools").join("shader-cache").join("build_cache.py");
-    let harness = app.join("tools").join("spirv_harness").join("spirv_harness.exe");
+    let harness_dir = app.join("tools").join("spirv_harness");
+    let harness = if cfg!(windows) { harness_dir.join("spirv_harness.exe") } else { harness_dir.join("spirv_harness") };
     if !(py.is_file() && tool.is_file() && harness.is_file()) {
         return;
     }
@@ -576,16 +661,29 @@ pub fn container_mounts(dirs: &[PathBuf], home: Option<&Path>) -> Option<String>
     (!out.is_empty()).then(|| out.iter().map(|d| d.to_string_lossy().into_owned()).collect::<Vec<_>>().join(":"))
 }
 
-/// The Linux folders fefw.ini in `dir` points the game at ([fs] romfs, exefs, mods, [aoc] dir; Z:/x is /x) and the run folder.
+/// The Linux folders nxrt.ini in `dir` points the game at ([fs] romfs, exefs, mods, [aoc] dir, [nvn] shader_cache parent and
+/// bc7_cache; Z:/x is /x) and the run folder.
 fn ini_dirs(dir: &Path) -> Vec<PathBuf> {
     let ini = crate::ini::Ini::parse(&std::fs::read_to_string(dir.join(crate::settings::GAME_INI)).unwrap_or_default());
     let mut v = vec![dir.to_path_buf()];
-    for (s, k) in [("fs", "romfs"), ("fs", "exefs"), ("fs", "mods"), ("aoc", "dir")] {
+    for (s, k, parent) in [
+        ("fs", "romfs", false),
+        ("fs", "exefs", false),
+        ("fs", "mods", false),
+        ("aoc", "dir", false),
+        ("nvn", "shader_cache", true), // programs.bin and prepare.state live beside spirv/
+        ("nvn", "bc7_cache", false),
+    ] {
         let p = ini.get(s, k).unwrap_or_default().replace('\\', "/");
-        if let Some(rest) = p.strip_prefix("Z:").or_else(|| p.strip_prefix("z:")) {
-            v.push(PathBuf::from(rest));
+        let path = if let Some(rest) = p.strip_prefix("Z:").or_else(|| p.strip_prefix("z:")) {
+            Some(PathBuf::from(rest))
         } else if p.starts_with('/') {
-            v.push(PathBuf::from(p));
+            Some(PathBuf::from(p))
+        } else {
+            None
+        };
+        if let Some(p) = path {
+            v.push(if parent { p.parent().map(Path::to_path_buf).unwrap_or(p) } else { p });
         }
     }
     v
@@ -597,7 +695,7 @@ fn likely_cause(report: &str) -> Option<String> {
     (!cause.is_empty()).then(|| format!("The game stopped: {cause}"))
 }
 
-/// The explanation in fefw_fatal.txt: the text after its first line (a heading), on one line.
+/// The explanation in xc2_boot_fatal.txt: the text after its first line (a heading), on one line.
 fn fatal_message(text: &str) -> String {
     let body = text.split_once('\n').map_or(text, |(_, rest)| rest);
     body.split_whitespace().collect::<Vec<_>>().join(" ")
@@ -627,7 +725,7 @@ mod tests {
 
     #[test]
     fn a_fatal_file_gives_its_explanation() {
-        let t = "fefw cannot find the game's files.\n\nThe game's files cannot be read:\n  /x/romfs\n\nRun Set up again.\n";
+        let t = "xc2_boot.exe cannot find the game's files.\n\nThe game's files cannot be read:\n  /x/romfs\n\nRun Set up again.\n";
         assert_eq!(fatal_message(t), "The game's files cannot be read: /x/romfs Run Set up again.");
         assert_eq!(fatal_message(""), "");
         assert_eq!(likely_cause("LIKELY CAUSE: the files are incomplete.\n\nHOST EXCEPTION").as_deref(), Some("The game stopped: the files are incomplete."));
@@ -638,7 +736,7 @@ mod tests {
     fn folders_outside_the_container_are_mounted() {
         let p = |s: &str| PathBuf::from(s);
         let home = p("/home/me");
-        let dirs = [p("/home/me/fefw"), p("/cracks/ROMs/FEFW/romfs"), p("/cracks/ROMs/FEFW/exefs"), p("/cracks/ROMs"), p("/mnt/sd/x"), p("/run/media/me/sd")];
+        let dirs = [p("/home/me/xc2"), p("/cracks/ROMs/XC2/romfs"), p("/cracks/ROMs/XC2/exefs"), p("/cracks/ROMs"), p("/mnt/sd/x"), p("/run/media/me/sd")];
         assert_eq!(container_mounts(&dirs, Some(&home)).as_deref(), Some("/cracks/ROMs"));
         assert_eq!(container_mounts(&[p("/home/me/a"), p("/media/b"), p("/a:b")], Some(&home)), None);
         assert_eq!(container_mounts(&[p("/games/r"), p("/srv/d")], None).as_deref(), Some("/games/r:/srv/d"));
@@ -661,6 +759,22 @@ mod tests {
             assert_eq!(vdf_values(vdf, "path"), ["/mnt/a b"]);
             assert_eq!(vdf_values(vdf, "require_tool_appid"), ["1628350"]);
         }
+    }
+
+    #[test]
+    fn wine_prefix_is_in_recomplauncher_data() {
+        fn env<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> + 'a {
+            move |k| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.into())
+        }
+        let d = if cfg!(windows) { r"C:\g\recompdata" } else { "/g/recompdata" };
+        let home = [("HOME", "/home/me")];
+        assert_eq!(proton_prefix(env(&home)), Some(PathBuf::from("/home/me/.local/share/xc2-ns2-recomp/proton")), "as before without the launcher");
+        assert_eq!(wine_prefix(env(&home)), None, "umu-run and wine keep their own prefix without the launcher");
+        let rl = [("HOME", "/home/me"), ("RECOMPLAUNCHER_DATA", d)];
+        assert_eq!(proton_prefix(env(&rl)), Some(Path::new(d).join("proton")));
+        assert_eq!(wine_prefix(env(&rl)), Some(Path::new(d).join("wine")));
+        assert_eq!(wine_prefix(env(&[("RECOMPLAUNCHER_DATA", d), ("WINEPREFIX", "/p")])), None, "a WINEPREFIX the player set wins");
+        assert_eq!(wine_prefix(env(&[("RECOMPLAUNCHER_DATA", "")])), None, "empty is not set");
     }
 
     #[test]
@@ -704,7 +818,7 @@ mod tests {
         std::fs::write(root.join("shader_cache/spirv.preload.pack"), b"pack").unwrap();
         std::fs::write(root.join("shader_cache/spirv.preload.pack.new"), b"a killed prefill").unwrap();
         let app = root.join("app");
-        let _ = package_command(&app, &root, &root.join("xc2_boot.exe"));
+        let _ = package_command(&app, &root, &root.join("xc2_boot.exe"), &[]);
         assert!(!root.join("shader_cache/spirv.preload.pack").exists(), "a pack older than a replaced shader hides it");
         assert!(!root.join("shader_cache/spirv.preload.pack.new").exists(), "a killed prefill leaves a 48 MB half file");
         let _ = std::fs::remove_dir_all(&root);
@@ -717,7 +831,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let app = root.join("app");
-        let cmd = package_command(&app, &root, &root.join("xc2_boot.exe"));
+        let cmd = package_command(&app, &root, &root.join("xc2_boot.exe"), &[]);
         let mut env_log = None;
         for (k, v) in cmd.get_envs() {
             if k.to_string_lossy() == "NXRT_LOG" {
@@ -726,7 +840,8 @@ mod tests {
         }
         let log = env_log.expect("NXRT_LOG must be set beside --log");
         let want = root.join("work").join("logs");
-        assert!(log.starts_with(&want.to_string_lossy().to_string()), "the session log goes under work/logs: {log}");
+        let host_log = log.strip_prefix("Z:").unwrap_or(&log);
+        assert!(host_log.starts_with(&want.to_string_lossy().to_string()), "the session log goes under work/logs: {log}");
         assert!(log.ends_with(".log"), "one file per session: {log}");
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         let i = args.iter().position(|a| a == "--log").expect("--log stays for a runtime that only knows the argument");

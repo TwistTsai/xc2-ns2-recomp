@@ -31,7 +31,6 @@ memory	heap_commit_mb
 nvn	async_submit	
 nvn	barrier_keeps_pass	
 nvn	compute_direct	
-nvn	compute_shadows	
 nvn	cull_off_all	
 nvn	debug_null_format	
 nvn	depth_format_d32	

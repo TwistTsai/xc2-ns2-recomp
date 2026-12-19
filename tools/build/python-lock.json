@@ -29,5 +29,29 @@
     "version": "2.5.5",
     "file": "numpy-2.5.5-cp313-cp313-win_amd64.whl",
     "sha256": "e0608d1585557b68dcb6a70a41654f7536567960afad79d91752d2863b242b68"
+  },
+  "linux": {
+    "python": {
+      "version": "3.13.18",
+      "tag": "20261026",
+      "file": "cpython-3.13.18+20261026-x86_64-unknown-linux-gnu-install_only.tar.gz",
+      "sha256": "126343c54daff4068efc1ac269518d0cc202d57857794948103dd1454e8881be"
+    },
+    "capstone": {
+      "version": "5.0.9",
+      "runtime": "5.0.7"
+    },
+    "lz4": {
+      "version": "4.4.5"
+    },
+    "zstandard": {
+      "version": "0.26.0"
+    },
+    "pillow": {
+      "version": "13.0.0"
+    },
+    "numpy": {
+      "version": "2.5.5"
+    }
   }
 }

@@ -1,10 +1,11 @@
 # Launcher language packs
 
 The launcher ships with built-in English and Simplified Chinese. Additional
-languages are plain JSON files in a `locales` folder next to `fefw-launcher.exe`:
+languages are plain JSON files in a `locales` folder next to `xc2-launcher.exe` (Windows) or `xc2-launcher.AppImage`
+(Linux):
 
 ```
-fefw-launcher.exe
+xc2-launcher.exe
 locales/
   template.json   <- starting point for a new translation
   de.json         <- example: German

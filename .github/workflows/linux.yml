@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       publish_release:
-        description: 'Publish or update the linux-latest release with the AppImage and installer'
+        description: 'Publish or update the linux-latest release with the AppImage and installer (also automatic on main pushes)'
         required: false
-        default: false
+        default: true
         type: boolean
   push:
     branches:
@@ -124,7 +124,7 @@ jobs:
           if-no-files-found: error
 
       - name: Publish linux-latest release
-        if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
+        if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true) }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

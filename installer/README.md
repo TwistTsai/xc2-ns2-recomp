@@ -1,8 +1,9 @@
 # Linux installer for XC2 NS2 Recomp
 
-`xc2-ns2-recomp-install.desktop` is the one file a player downloads in Desktop Mode and opens. It downloads the latest
-installer script from the fork's latest GitHub release (with a raw `main` fallback), then runs it. A browser may save the
-file as `...desktop.download`: remove the `.download`.
+Download `xc2-ns2-recomp-install.desktop` from
+<https://github.com/TwistTsai/xc2-ns2-recomp/releases/latest/download/xc2-ns2-recomp-install.desktop> and open it in
+Desktop Mode. It downloads the latest installer script from the fork's latest GitHub release (with a raw `main` fallback),
+then runs it. A browser may save the file as `...desktop.download`: remove the `.download`.
 
 The installer uses zenity dialogs when available; on a desktop without zenity it opens a terminal window. Over SSH, or
 with `--text`, run `python3 installer/xc2_install.py` in a terminal.
@@ -33,9 +34,10 @@ python3 installer/xc2_install.py --packages /path/to/build --text
 
 The `.github/workflows/linux.yml` workflow builds the AppImage and deb, tests this installer, uploads the
 `xc2-linux-installer` artifact (installer `.desktop`, installer `.py`, AppImage and deb), and offers `publish_release`
-when started manually. With `publish_release` enabled it creates or updates the `linux-latest` release, so the
-`.desktop` file can install the standalone launcher directly. When a full `XC2-package-dist-*-linux-x64.tar.gz` is
-published in the same repository, the installer prefers that full package automatically.
+when started manually (true by default). Pushes to `main` that touch `launcher/`, `installer/`, or the workflow also
+create or update the `linux-latest` release automatically, so the `.desktop` file can install the standalone launcher
+directly. When a full `XC2-package-dist-*-linux-x64.tar.gz` is published in the same repository, the installer prefers
+that full package automatically.
 
 ## Testing
 

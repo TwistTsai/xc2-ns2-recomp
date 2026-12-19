@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Install XC2 NS2 Recomp
+Comment=Installs the Linux launcher and adds its Steam shortcut
+Icon=system-software-install
+Terminal=false
+StartupNotify=false
+Categories=Game;Utility;
+Exec=sh -c "mkdir -p ~/.cache/xc2-ns2-recomp-install && exec 9>~/.cache/xc2-ns2-recomp-install/lock && { flock -n 9 || { if command -v zenity; then zenity --info --title='XC2 NS2 Recomp installer' --text='The installer is already running.'; else kdialog --title 'XC2 NS2 Recomp installer' --msgbox 'The installer is already running.'; fi; exit 1; }; } && { curl -fsSL --connect-timeout 60 -o ~/.cache/xc2-ns2-recomp-install/install.py https://github.com/TwistTsai/xc2-ns2-recomp/releases/latest/download/xc2-ns2-recomp-install.py || curl -fsSL --connect-timeout 60 -o ~/.cache/xc2-ns2-recomp-install/install.py https://raw.githubusercontent.com/TwistTsai/xc2-ns2-recomp/main/installer/xc2_install.py; } || { if command -v zenity; then zenity --error --title='XC2 NS2 Recomp installer' --text='The installer could not be downloaded. Check the internet connection and try again.'; else kdialog --title 'XC2 NS2 Recomp installer' --error 'The installer could not be downloaded. Check the internet connection and try again.'; fi; exit 1; }; exec python3 -I ~/.cache/xc2-ns2-recomp-install/install.py"

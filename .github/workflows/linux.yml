@@ -2,19 +2,27 @@ name: build-linux-launcher
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish or update the linux-latest release with the AppImage and installer'
+        required: false
+        default: false
+        type: boolean
   push:
     branches:
       - main
     paths:
       - 'launcher/**'
+      - 'installer/**'
       - '.github/workflows/linux.yml'
   pull_request:
     paths:
       - 'launcher/**'
+      - 'installer/**'
       - '.github/workflows/linux.yml'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-linux-launcher-${{ github.ref }}
@@ -65,6 +73,9 @@ jobs:
         working-directory: launcher
         run: npm ci
 
+      - name: Test Linux installer
+        run: python3 -m unittest discover -s installer/tests -p 'test_*.py' -v
+
       - name: Build Linux launcher (AppImage and deb)
         working-directory: launcher
         run: |
@@ -79,6 +90,15 @@ jobs:
           test -x src-tauri/target/release/xc2-launcher
           test -n "$(find src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' -print -quit)"
           test -n "$(find src-tauri/target/release/bundle/deb -maxdepth 1 -name '*.deb' -print -quit)"
+
+      - name: Stage installer bundle
+        run: |
+          mkdir -p linux-dist
+          cp installer/xc2-ns2-recomp-install.desktop linux-dist/
+          cp installer/xc2_install.py linux-dist/xc2-ns2-recomp-install.py
+          cp "$(find launcher/src-tauri/target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' -print -quit)" linux-dist/xc2-launcher.AppImage
+          find launcher/src-tauri/target/release/bundle/deb -maxdepth 1 -name '*.deb' -exec cp {} linux-dist/ \;
+          chmod +x linux-dist/xc2-launcher.AppImage linux-dist/xc2-ns2-recomp-install.py
 
       - name: Upload launcher binary
         uses: actions/upload-artifact@v4
@@ -95,3 +115,24 @@ jobs:
             launcher/src-tauri/target/release/bundle/appimage/*.AppImage
             launcher/src-tauri/target/release/bundle/deb/*.deb
           if-no-files-found: error
+
+      - name: Upload Linux installer bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: xc2-linux-installer
+          path: linux-dist/*
+          if-no-files-found: error
+
+      - name: Publish linux-latest release
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view linux-latest >/dev/null 2>&1; then
+            gh release create linux-latest \
+              --title "Linux launcher (latest)" \
+              --notes "Rolling Linux launcher artifacts: xc2-launcher.AppImage and the Desktop installer. A full game package, when published, is preferred by the installer." \
+              --latest
+          fi
+          gh release edit linux-latest --latest
+          gh release upload linux-latest linux-dist/* --clobber

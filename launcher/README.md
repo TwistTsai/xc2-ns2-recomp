@@ -16,3 +16,6 @@ the repository's setup engine (`engine/xc2_setup.py`), writes `nxrt.ini` in the 
   accepts a custom command; Proton/Wine prefixes live under `~/.local/share/xc2-ns2-recomp/` (or
   `RECOMPLAUNCHER_DATA` when RecompLauncher starts the launcher). The Play page also offers **Add to Steam**.
 - The icon is drawn by `icon/make_icon.py` (no outside artwork); `npx tauri icon icon/icon.png -o src-tauri/icons` makes the sizes.
+- Headless commands for scripts and the Desktop installer: `--status` prints one JSON line with the install layout,
+  setup state, executable path state and Steam shortcut ids; `--add-to-steam --before-setup --close-steam` adds or
+  refreshes the Steam shortcut even before `xc2_boot.exe` is built. Both lines carry `event: end` and `api: 1`.

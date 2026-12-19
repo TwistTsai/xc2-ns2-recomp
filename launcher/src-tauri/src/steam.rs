@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Linux: adds fefw.exe to Steam as a non-Steam game (userdata/<account>/config/shortcuts.vdf), so it can be started from Steam and
+//! Linux: adds xc2_boot.exe to Steam as a non-Steam game (userdata/<account>/config/shortcuts.vdf), so it can be started from Steam and
 //! from the Steam Deck's Game Mode. Steam gives an added .exe Proton by itself, so only the shortcut is written.
 //!
 //! Steam keeps shortcuts.vdf in memory and writes it back when it exits, so the file is only changed while Steam is closed: a
@@ -141,9 +141,28 @@ fn quoted(p: &Path) -> String {
     format!("\"{}\"", p.display())
 }
 
-/// Whether a shortcut entry starts this fefw.exe (the one the launcher added, or one the player added by hand).
+/// Whether a shortcut entry starts this xc2_boot.exe (the one the launcher added, or one the player added by hand).
 fn is_ours(e: &[(Vec<u8>, Node)], exe: &Path) -> bool {
     str_of(e, "Exe").trim().trim_matches('"') == exe.to_string_lossy()
+}
+
+/// The ids in `files` (accounts' shortcuts.vdf) of the shortcuts that start `exe`, each once. A file that cannot be read as one,
+/// and an entry without an id, say nothing.
+fn ids_in(files: impl Iterator<Item = Vec<u8>>, exe: &Path) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for top in files.filter_map(|d| parse(&d).ok()) {
+        let Some(Node::Map(list)) = get(&top, "shortcuts") else { continue };
+        for (_, v) in list {
+            if let Node::Map(e) = v {
+                if let (true, Some(Node::Int(id))) = (is_ours(e, exe), get(e, "appid")) {
+                    if !ids.contains(id) {
+                        ids.push(*id);
+                    }
+                }
+            }
+        }
+    }
+    ids
 }
 
 const DIR_VAR: &str = "NXRT_LAUNCHER_DIR=\"";
@@ -295,8 +314,18 @@ pub struct State {
     /// Steam is installed for this user (Linux only)
     pub available: bool,
     pub running: bool,
-    /// a shortcut to this fefw.exe exists already (as saved on disk)
+    /// a shortcut to this xc2_boot.exe exists already (as saved on disk)
     pub added: bool,
+}
+
+/// Linux: the ids of the Steam shortcuts that start this xc2_boot.exe, as saved on disk, at most one an account unless the
+/// player made more. Steam starts a shortcut by its id.
+pub fn shortcut_ids(exe: &Path) -> Vec<u32> {
+    let Some(inst) = find_install().filter(|_| cfg!(target_os = "linux")) else {
+        return vec![];
+    };
+    let files = accounts(&inst.root).into_iter().filter_map(|a| fs::read(a.join("config").join("shortcuts.vdf")).ok());
+    ids_in(files, exe)
 }
 
 pub fn state(exe: &Path) -> State {

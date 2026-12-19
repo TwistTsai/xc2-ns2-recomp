@@ -14,7 +14,8 @@
 #
 # Run on x86_64 Linux (SteamOS Desktop Mode, Ubuntu, WSL2) with node 20+, npm, Rust (rustup), .NET 10 SDK, git, curl,
 # unzip, rsync, python3, tar and Tauri's Linux build packages (see docs/BUILD.md).
-# Output: <out>/XC2-package-dist-<version>-linux-x64.tar.gz (with a top-level xc2-ns2-recomp-<version>/ folder).
+# Output: <out>/XC2-package-dist-<version>-linux-x64.tar.gz (with a top-level xc2-ns2-recomp-<version>/ folder), plus
+# the Desktop installer (xc2-ns2-recomp-install.py and xc2-ns2-recomp-install.desktop) next to it.
 set -euo pipefail
 
 usage() {
@@ -254,3 +255,7 @@ when=$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 0)
 tar -C "$STAGE" --sort=name --owner=0 --group=0 --numeric-owner --mode=go-w --mtime="@$when" -cf - "$NAME" | gzip -n -9 > "$tarball"
 "$PYBIN" -I -B "$ROOT/tools/build/verify_payload.py" --root "$PKG" --version "$VERSION" --platform linux --archive "$tarball"
 echo "wrote $tarball ($(( $(stat -c %s "$tarball") / 1048576 )) MiB)"
+cp "$ROOT/installer/xc2_install.py" "$OUT/xc2-ns2-recomp-install.py"
+cp "$ROOT/installer/xc2-ns2-recomp-install.desktop" "$OUT/xc2-ns2-recomp-install.desktop"
+chmod +x "$OUT/xc2-ns2-recomp-install.py" "$OUT/xc2-ns2-recomp-install.desktop"
+echo "wrote $OUT/xc2-ns2-recomp-install.py and $OUT/xc2-ns2-recomp-install.desktop"

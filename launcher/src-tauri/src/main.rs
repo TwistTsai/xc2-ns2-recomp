@@ -1639,8 +1639,139 @@ fn safe_mode_on_start(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>
     play_on_start(args.iter()) && args.iter().any(|arg| arg.as_ref() == "--safe-mode")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum HeadlessCommand {
+    Status,
+    AddToSteam { before_setup: bool, close_steam: bool },
+}
+
+fn headless_command(args: &[std::ffi::OsString]) -> Option<HeadlessCommand> {
+    let has = |flag: &str| args.iter().any(|a| a.to_str() == Some(flag));
+    if has("--status") {
+        Some(HeadlessCommand::Status)
+    } else if has("--add-to-steam") {
+        Some(HeadlessCommand::AddToSteam { before_setup: has("--before-setup"), close_steam: has("--close-steam") })
+    } else {
+        None
+    }
+}
+
+fn headless_config_id() -> String {
+    const TAURI_CONF: &str = include_str!("../tauri.conf.json");
+    serde_json::from_str::<serde_json::Value>(TAURI_CONF)
+        .ok()
+        .and_then(|v| v.get("identifier").and_then(|i| i.as_str()).map(String::from))
+        .unwrap_or_else(|| "io.github.weile10000.xc2-ns2-recomp".to_string())
+}
+
+/// launcher.json's path without a running Tauri app: Tauri's app_config_dir() is <base>/<identifier> on every platform.
+fn headless_config_path() -> Option<PathBuf> {
+    let base = if cfg!(windows) {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    } else if cfg!(target_os = "macos") {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Library").join("Application Support"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    }?;
+    Some(base.join(headless_config_id()).join("launcher.json"))
+}
+
+fn load_headless_config() -> Config {
+    headless_config_path()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn headless_status() -> serde_json::Value {
+    let cfg = load_headless_config();
+    let install = exe_dir();
+    let package = package_tools().is_some();
+    let repo = repo_of(&cfg);
+    let game_dir = repo.as_ref().map(|r| game_dir_of(&cfg, r));
+    let resolved = paths(&cfg);
+    let exe = match &resolved {
+        Ok(p) => Some(p.exe()),
+        Err(_) => match (&game_dir, package) {
+            (Some(d), true) => Some(d.join("xc2_boot.exe")),
+            _ => repo.as_ref().map(|r| setup::exe_path(r)),
+        },
+    };
+    let setup_complete = matches!(&resolved, Ok(p) if setup::complete(p));
+    let problem = resolved.as_ref().err().cloned();
+    let shortcuts = exe.as_deref().map(steam::shortcut_ids).unwrap_or_default();
+    serde_json::json!({
+        "state": "done",
+        "package": package,
+        "install_dir": dump::fwd(&install),
+        "game_dir": game_dir.as_deref().map(dump::fwd),
+        "dump_dir": cfg.dump_dir.clone(),
+        "busy": serde_json::Value::Null,
+        "exe_exists": exe.as_deref().is_some_and(|e| e.is_file()),
+        "setup_complete": setup_complete,
+        "problem": problem,
+        "steam_shortcuts": shortcuts,
+    })
+}
+
+/// Adds xc2_boot.exe to Steam without the window. `before_setup` allows the shortcut before the exe is built; `close_steam`
+/// lets a running Steam be closed and started again.
+fn headless_add_to_steam(before_setup: bool, close_steam: bool) -> serde_json::Value {
+    let result = (|| -> Result<serde_json::Value, String> {
+        let cfg = load_headless_config();
+        let repo = need_repo(&cfg)?;
+        let package = package_tools().is_some();
+        let game_dir = game_dir_of(&cfg, &repo);
+        let exe = if package { game_dir.join("xc2_boot.exe") } else { setup::exe_path(&repo) };
+        if !before_setup && !exe.is_file() {
+            return Err("xc2_boot.exe is not built yet. Run Set up first.".into());
+        }
+        fs::create_dir_all(&game_dir).map_err(|e| format!("cannot create {}: {e}", game_dir.display()))?;
+        let launcher_dir = (game_dir != exe_dir()).then(|| dump::game_path(&exe_dir()));
+        let mut reads = vec![game_dir.clone(), exe_dir()];
+        if let Ok(p) = paths(&cfg) {
+            reads.push(p.romfs.clone());
+            reads.push(p.plain_exefs());
+            reads.extend(p.dlc);
+        }
+        let message = steam::add(&exe, &game_dir, launcher_dir.as_deref(), &reads, close_steam)?;
+        Ok(serde_json::json!({
+            "state": "done",
+            "message": message,
+            "steam_shortcuts": steam::shortcut_ids(&exe),
+        }))
+    })();
+    match result {
+        Ok(value) => value,
+        Err(message) => serde_json::json!({ "state": "error", "message": message }),
+    }
+}
+
+fn run_headless(args: &[std::ffi::OsString]) -> Option<i32> {
+    let command = headless_command(args)?;
+    let value = match command {
+        HeadlessCommand::Status => headless_status(),
+        HeadlessCommand::AddToSteam { before_setup, close_steam } => headless_add_to_steam(before_setup, close_steam),
+    };
+    let code = if value.get("state").and_then(|v| v.as_str()) == Some("done") { 0 } else { 1 };
+    let mut fields = value;
+    if let Some(map) = fields.as_object_mut() {
+        map.insert("event".to_string(), serde_json::Value::String("end".to_string()));
+        map.insert("api".to_string(), serde_json::json!(1));
+    }
+    println!("{fields}");
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    Some(code)
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let Some(code) = run_headless(&args) {
+        std::process::exit(code);
+    }
     let play_on_start = cfg!(windows) && play_on_start(&args);
     let safe_mode = safe_mode_on_start(&args);
     // #92 phase 2: a package install keeps its program files in <install>/app. An install from before that (or a zip
@@ -1758,6 +1889,21 @@ mod tests {
         assert!(!safe_mode_on_start(["--play"]));
         assert!(safe_mode_on_start(["--play", "--safe-mode"]));
         assert!(!safe_mode_on_start(["--safe-mode", "--help"]));
+    }
+
+    #[test]
+    fn headless_arguments_select_status_and_add_to_steam() {
+        let args = |items: &[&str]| items.iter().map(|s| std::ffi::OsString::from(*s)).collect::<Vec<_>>();
+        assert_eq!(headless_command(&args(&["--status"])), Some(HeadlessCommand::Status));
+        assert_eq!(
+            headless_command(&args(&["--add-to-steam"])),
+            Some(HeadlessCommand::AddToSteam { before_setup: false, close_steam: false })
+        );
+        assert_eq!(
+            headless_command(&args(&["--add-to-steam", "--before-setup", "--close-steam"])),
+            Some(HeadlessCommand::AddToSteam { before_setup: true, close_steam: true })
+        );
+        assert_eq!(headless_command(&args(&["--play"])), None);
     }
 
     #[test]

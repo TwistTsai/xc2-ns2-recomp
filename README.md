@@ -68,6 +68,9 @@ On Linux / SteamOS the launcher is a native AppImage. `xc2_boot.exe` stays a Win
 Proton, `umu-run`, or Wine (`Settings > Runner`, or **Add to Steam** on the Play page). The Linux release tarball is
 `XC2-package-dist-<version>-linux-x64.tar.gz`.
 
+For a one-click Desktop Mode install, open `installer/xc2-ns2-recomp-install.desktop` (or download it from the fork's
+latest release). See [installer/README.md](installer/README.md) for local packages and release publishing.
+
 <details>
 <summary><strong>What you must supply, save locations, in-game hotkeys &amp; bug reports</strong></summary>
 
@@ -224,6 +227,9 @@ packages for the AppImage). Full steps: [docs/BUILD.md](docs/BUILD.md) & [docs/E
 Linux / SteamOS 使用原生 AppImage 启动器；`xc2_boot.exe` 仍是 Windows 程序，由 Steam 的 Proton、`umu-run` 或 Wine
 运行（在 **Settings > Runner** 配置，或在 Play 页点击 **Add to Steam**）。Linux 发行包名为
 `XC2-package-dist-<version>-linux-x64.tar.gz`。
+
+桌面模式一键安装可打开 `installer/xc2-ns2-recomp-install.desktop`（也可以从 fork 的最新 Release 下载）；完整说明见
+[installer/README.md](installer/README.md)。
 
 <details>
 <summary><strong>自备清单、存档位置、游戏内快捷键与反馈报告方法（点击展开）</strong></summary>
